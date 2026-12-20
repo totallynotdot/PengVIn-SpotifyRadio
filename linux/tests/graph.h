@@ -5,6 +5,7 @@
 #include <string>
 #include <cstring>
 #include <stdexcept>
+#include <functional>
 class Graph {
     pw_thread_loop* loop{}; pw_context* context{}; pw_core* core{}; pw_registry* registry{}; pw_metadata* metadata{};
     spa_hook coreHook{},registryHook{},metadataHook{};
@@ -28,9 +29,16 @@ class Graph {
             static const pw_metadata_events events{PW_VERSION_METADATA_EVENTS,property};
             pw_metadata_add_listener(g.metadata,&g.metadataHook,&events,&g);
         }
+        pw_thread_loop_signal(g.loop,false);
     }
-    static void removed(void* p,uint32_t id) {auto& g=*static_cast<Graph*>(p);g.nodes.erase(id);g.targets.erase(id);g.links.erase(id);}
-    uint32_t id(const std::string& name) const {for (const auto& [id,node]:nodes) if(node.name==name)return id;throw std::runtime_error("missing fixture node: "+name);}
+    static void removed(void* p,uint32_t id) {auto& g=*static_cast<Graph*>(p);g.nodes.erase(id);g.targets.erase(id);g.links.erase(id);pw_thread_loop_signal(g.loop,false);}
+    uint32_t findId(const std::string& name) const {for (const auto& [id,node]:nodes) if(node.name==name)return id;return PW_ID_ANY;}
+    uint32_t id(const std::string& name) const {const auto node=findId(name);if(node!=PW_ID_ANY)return node;throw std::runtime_error("missing fixture node: "+name);}
+    unsigned linkCount(uint32_t source,uint32_t target) const {
+        unsigned count=0;
+        for(const auto& [id,link]:links){(void)id;if(link.first==source && link.second==target)++count;}
+        return count;
+    }
     void sync() {
         done=false;sequence=pw_core_sync(core,PW_ID_CORE,0);
         timespec deadline{};pw_thread_loop_get_time(loop,&deadline,2000000000);
@@ -59,9 +67,31 @@ public:
         pw_thread_loop_lock(loop);sync();const bool result=targets[id(stream)]==nodes.at(id(target)).serial; if (!result) std::fprintf(stderr,"route: actual=%s expected=%s\n",targets[id(stream)].c_str(),nodes.at(id(target)).serial.c_str());pw_thread_loop_unlock(loop);return result;
     }
     unsigned linksTo(const std::string& stream,const std::string& sink) {
-        pw_thread_loop_lock(loop);sync();const auto source=id(stream),target=id(sink);unsigned count=0;
-        for(const auto& [id,link]:links){(void)id;if(link.first==source && link.second==target)++count;}
+        pw_thread_loop_lock(loop);sync();const auto count=linkCount(id(stream),id(sink));
         pw_thread_loop_unlock(loop);return count;
+    }
+    bool waitLinks(const std::string& stream,const std::string& sink,unsigned expected,
+                   const std::function<void()>& service={}) {
+        timespec deadline{};pw_thread_loop_get_time(loop,&deadline,2000000000);
+        for (;;) {
+            // Service the backend outside this graph's lock: it has its own loop.
+            if(service) service();
+            pw_thread_loop_lock(loop);
+            const auto source=findId(stream),target=findId(sink);
+            if(source!=PW_ID_ANY && target!=PW_ID_ANY && linkCount(source,target)==expected) {
+                pw_thread_loop_unlock(loop);return true;
+            }
+            timespec now{};pw_thread_loop_get_time(loop,&now,0);
+            if(now.tv_sec>deadline.tv_sec || (now.tv_sec==deadline.tv_sec && now.tv_nsec>=deadline.tv_nsec)) {
+                pw_thread_loop_unlock(loop);return false;
+            }
+            // A core acknowledgment also advances active service waits: the
+            // backend can receive metadata after this observer's notification.
+            // Passive waits wake only on registry changes (or the deadline).
+            if(service) {done=false;sequence=pw_core_sync(core,PW_ID_CORE,0);}
+            pw_thread_loop_timed_wait_full(loop,&deadline);
+            pw_thread_loop_unlock(loop);
+        }
     }
     unsigned outgoing(const std::string& stream) {
         pw_thread_loop_lock(loop);sync();const auto node=id(stream);unsigned n=0;for(const auto& [id,link]:links){(void)id;if(link.first==node)++n;}pw_thread_loop_unlock(loop);return n;

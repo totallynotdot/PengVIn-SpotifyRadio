@@ -218,7 +218,7 @@ int main(int argc,char** argv) {
     check(sound->peak.load()>1900 && sound->peak.load()<2100,"shutdown restores desktop route and the latest Spotify slider value");
     sound->volume(1.f);
     // Reproduce the live Discord graph: independent captures of Spotify and
-    // game audio. Extra Spotify capture must not mute the game's PCM writer.
+    // the title's audio. Extra Spotify capture must not mute the title's PCM writer.
     {
         SoundFixture game("share-speakers","share-game","Game");
         std::this_thread::sleep_for(150ms);
@@ -234,33 +234,34 @@ int main(int argc,char** argv) {
                 pump(25);
                 host.peak=0;direct->peak=0;gameCapture.peak=0;
                 pump(10);
-                check(host.peak.load()>9000,"screen sharing preserves in-game Spotify");
+                check(host.peak.load()>9000,"screen sharing preserves Spotify in the title");
                 check(direct->peak.load()==0 && graph->linksTo("radio-test-spotify","share-spotify-capture")==0,"sharing excludes direct Spotify capture");
-                check(gameCapture.peak.load()>9000 && graph->linksTo("share-game","share-game-capture")==2,"game capture remains connected");
-                check(graph->linksTo("share-game","share-speakers")==2,"game speaker routing is untouched");
+                check(gameCapture.peak.load()>9000 && graph->linksTo("share-game","share-game-capture")==2,"the title capture remains connected");
+                check(graph->linksTo("share-game","share-speakers")==2,"the title output routing is untouched");
                 state.volume=.25f; pump(50); host.peak=0; pump(10);
                 if (!(host.peak.load()>2400 && host.peak.load()<2700 && direct->peak.load()==0))
-                    std::fprintf(stderr,"share volume: game=%d direct=%d\n",host.peak.load(),direct->peak.load());
-                check(host.peak.load()>2400 && host.peak.load()<2700 && direct->peak.load()==0,"shared Spotify cannot bypass the game volume slider");
+                    std::fprintf(stderr,"share volume: title=%d direct=%d\n",host.peak.load(),direct->peak.load());
+                check(host.peak.load()>2400 && host.peak.load()<2700 && direct->peak.load()==0,"shared Spotify cannot bypass the title volume slider");
                 state.volume=1; state.hardMute=true; pump(10);host.peak=0;pump(10);
-                check(host.peak.load()==0 && direct->peak.load()==0,"shared Spotify cannot bypass game pause");
+                check(host.peak.load()==0 && direct->peak.load()==0,"shared Spotify cannot bypass the title pause");
                 state.hardMute=false;
                 if (attempt<2) {direct.reset();pump(5);}
             }
         }
-        std::this_thread::sleep_for(200ms);
-        check(graph->linksTo("radio-test-spotify","share-spotify-capture")==2,"shutdown restores surviving direct capture");
+        check(graph->waitLinks("radio-test-spotify","share-spotify-capture",2),"shutdown restores surviving direct capture");
     }
     for (const char* key : {"target.object", "target.node"}) {
         CaptureFixture retargeted("retargeted-share","radio-test-spotify");
+        check(graph->waitLinks("radio-test-spotify","retargeted-share",2),"direct capture connected before isolation");
         {
             radio::PipeWireAudio audio(config,output);
-            for(int n=0;n<40;++n){audio.service(getpid());std::this_thread::sleep_for(20ms);}
-            check(graph->linksTo("radio-test-spotify","retargeted-share")==0,"direct capture isolated before retarget");
+            const auto service=[&]{audio.service(getpid());};
+            check(graph->waitLinks("radio-test-spotify","retargeted-share",0,service),"direct capture isolated before retarget");
             graph->route("retargeted-share","radio-browser",key);
-            for(int n=0;n<20;++n){audio.service(getpid());std::this_thread::sleep_for(20ms);}
+            check(graph->waitLinks("radio-browser","retargeted-share",2,service) &&
+                  graph->waitLinks("radio-test-spotify","retargeted-share",0,service),"capture follows its manual target");
         }
-        check(graph->linksTo("radio-test-spotify","retargeted-share")==0 && graph->linksTo("radio-browser","retargeted-share")==2,
+        check(graph->waitLinks("radio-browser","retargeted-share",2) && graph->linksTo("radio-test-spotify","retargeted-share")==0,
             "shutdown respects a capture retargeted by its user");
     }
     // Explicit manual moves are respected both while active and at shutdown.
