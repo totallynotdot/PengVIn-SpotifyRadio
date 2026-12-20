@@ -6,7 +6,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <functional>
+#include "test_events.h"
 class Graph {
+    TestEvents& events;
     pw_thread_loop* loop{}; pw_context* context{}; pw_core* core{}; pw_registry* registry{}; pw_metadata* metadata{};
     spa_hook coreHook{},registryHook{},metadataHook{};
     struct Node { std::string name,serial; };
@@ -14,9 +16,11 @@ class Graph {
     std::map<uint32_t,std::string> targets;
     std::map<uint32_t,std::pair<uint32_t,uint32_t>> links;
     int sequence{}; bool done{};
-    static void synced(void* p,uint32_t,int seq) {auto& g=*static_cast<Graph*>(p);if(seq==g.sequence){g.done=true;pw_thread_loop_signal(g.loop,false);}}
+    static void synced(void* p,uint32_t,int seq) {auto& g=*static_cast<Graph*>(p);if(seq==g.sequence){g.done=true;pw_thread_loop_signal(g.loop,false);g.events.signal();}}
     static int property(void* p,uint32_t id,const char* key,const char*,const char* value) {
-        if (!key || !std::strcmp(key,"target.object")) static_cast<Graph*>(p)->targets[id]=value?value:"";return 0;
+        auto& g=*static_cast<Graph*>(p);
+        if (!key || !std::strcmp(key,"target.object")) g.targets[id]=value?value:"";
+        g.events.signal();return 0;
     }
     static void global(void* p,uint32_t id,uint32_t,const char* type,uint32_t version,const spa_dict* props) {
         auto& g=*static_cast<Graph*>(p);
@@ -29,9 +33,9 @@ class Graph {
             static const pw_metadata_events events{PW_VERSION_METADATA_EVENTS,property};
             pw_metadata_add_listener(g.metadata,&g.metadataHook,&events,&g);
         }
-        pw_thread_loop_signal(g.loop,false);
+        pw_thread_loop_signal(g.loop,false);g.events.signal();
     }
-    static void removed(void* p,uint32_t id) {auto& g=*static_cast<Graph*>(p);g.nodes.erase(id);g.targets.erase(id);g.links.erase(id);pw_thread_loop_signal(g.loop,false);}
+    static void removed(void* p,uint32_t id) {auto& g=*static_cast<Graph*>(p);g.nodes.erase(id);g.targets.erase(id);g.links.erase(id);pw_thread_loop_signal(g.loop,false);g.events.signal();}
     uint32_t findId(const std::string& name) const {for (const auto& [id,node]:nodes) if(node.name==name)return id;return PW_ID_ANY;}
     uint32_t id(const std::string& name) const {const auto node=findId(name);if(node!=PW_ID_ANY)return node;throw std::runtime_error("missing fixture node: "+name);}
     unsigned linkCount(uint32_t source,uint32_t target) const {
@@ -45,7 +49,8 @@ class Graph {
         while(!done)if(pw_thread_loop_timed_wait_full(loop,&deadline)<0)throw std::runtime_error("graph sync timeout");
     }
 public:
-    Graph() {
+    explicit Graph(TestEvents& e) : events(e) {
+        pw_init(nullptr,nullptr);
         loop=pw_thread_loop_new("test-graph",nullptr);context=pw_context_new(pw_thread_loop_get_loop(loop),nullptr,0);core=pw_context_connect(context,nullptr,0);
         static const auto events=[] {pw_core_events e{};e.version=PW_VERSION_CORE_EVENTS;e.done=synced;return e;}();
         pw_core_add_listener(core,&coreHook,&events,this);registry=pw_core_get_registry(core,PW_VERSION_REGISTRY,0);
