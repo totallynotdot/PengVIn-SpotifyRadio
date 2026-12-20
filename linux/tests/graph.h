@@ -93,6 +93,14 @@ public:
             pw_thread_loop_unlock(loop);
         }
     }
+    bool waitRemoved(const std::string& name) {
+        pw_thread_loop_lock(loop);
+        timespec deadline{};pw_thread_loop_get_time(loop,&deadline,2000000000);
+        while(findId(name)!=PW_ID_ANY)
+            if(pw_thread_loop_timed_wait_full(loop,&deadline)<0)break;
+        const bool removed=findId(name)==PW_ID_ANY;
+        pw_thread_loop_unlock(loop);return removed;
+    }
     unsigned outgoing(const std::string& stream) {
         pw_thread_loop_lock(loop);sync();const auto node=id(stream);unsigned n=0;for(const auto& [id,link]:links){(void)id;if(link.first==node)++n;}pw_thread_loop_unlock(loop);return n;
     }

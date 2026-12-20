@@ -105,11 +105,23 @@ class CaptureFixture {
             int peak=0;
             for (uint32_t i=0;i<d.chunk->size/2;++i) peak=std::max(peak,std::abs(int(samples[i])));
             auto old=self.peak.load(); while(old<peak && !self.peak.compare_exchange_weak(old,peak)) {}
+            pw_thread_loop_signal(self.loop,false);
         }
         pw_stream_queue_buffer(self.stream,buffer);
     }
 public:
     std::atomic<int> peak{};
+    bool waitAudio() {
+        // This stream's process callback runs on the thread loop, without
+        // RT_PROCESS. Hold its lock so only fresh samples can satisfy the wait.
+        pw_thread_loop_lock(loop);
+        peak=0;
+        timespec deadline{};pw_thread_loop_get_time(loop,&deadline,2000000000);
+        while(peak.load()==0)
+            if(pw_thread_loop_timed_wait_full(loop,&deadline)<0)break;
+        const bool received=peak.load()>0;
+        pw_thread_loop_unlock(loop);return received;
+    }
     CaptureFixture(const char* name,const std::string& target) {
         loop=pw_thread_loop_new("share-test",nullptr);
         static const auto events=[] {pw_stream_events e{};e.version=PW_VERSION_STREAM_EVENTS;e.process=process;return e;}();
@@ -293,7 +305,8 @@ int main(int argc,char** argv) {
     sound->volume(.2f);
     auto crashCapture=std::make_unique<CaptureFixture>("crash-share","radio-test-spotify");
     auto expiredCapture=std::make_unique<CaptureFixture>("expired-share","radio-test-spotify");
-    std::this_thread::sleep_for(100ms);
+    check(graph->waitLinks("radio-test-spotify","crash-share",2),"surviving capture connected before crash worker");
+    check(graph->waitLinks("radio-test-spotify","expired-share",2),"expiring capture connected before crash worker");
     int ready[2];check(pipe(ready)==0,"crash worker pipe");
     posix_spawn_file_actions_t actions;posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_adddup2(&actions,ready[1],STDOUT_FILENO);
@@ -309,8 +322,10 @@ int main(int argc,char** argv) {
     {std::ifstream journal(std::filesystem::path(data)/"routes");std::string line;unsigned count=0;
      while(std::getline(journal,line)) count+=line.starts_with("@capture ");
      check(count==4,"crash journal records both stereo captures");}
-    expiredCapture.reset();std::this_thread::sleep_for(100ms);
+    expiredCapture.reset();
+    check(graph->waitRemoved("expired-share"),"expired capture removed before replacing its identity");
     expiredCapture=std::make_unique<CaptureFixture>("expired-share","radio-browser");
+    check(graph->waitLinks("radio-browser","expired-share",2),"replacement capture connected before recovery");
     {
         radio::PipeWireAudio recovered(config,output);
         for(int n=0;n<75;++n) {recovered.service(getpid());std::this_thread::sleep_for(20ms);}
@@ -318,8 +333,8 @@ int main(int argc,char** argv) {
     check(graph->targetsNode("radio-test-spotify","radio-test-output"),"restart restores original route after crash");
     sound->peak=0; std::this_thread::sleep_for(250ms);
     check(sound->peak.load()>1900 && sound->peak.load()<2100,"crash recovery restores Spotify volume limits as well as its route");
-    check(graph->linksTo("radio-test-spotify","crash-share")==2,"crash recovery restores surviving capture");
-    crashCapture->peak=0;std::this_thread::sleep_for(150ms);
+    check(graph->waitLinks("radio-test-spotify","crash-share",2),"crash recovery restores surviving capture");
+    check(crashCapture->waitAudio(),"restored capture receives fresh audio");
     check(crashCapture->peak.load()>1900 && crashCapture->peak.load()<2100,"restored capture respects desktop volume limits");
     check(graph->linksTo("radio-test-spotify","expired-share")==0 && graph->linksTo("radio-browser","expired-share")==2,"expired capture identity never inherits recovery links");
     crashCapture.reset();expiredCapture.reset();
