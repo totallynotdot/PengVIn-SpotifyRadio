@@ -5,7 +5,7 @@
 #include <vector>
 struct DBusConnection;
 namespace radio {
-struct Track { std::string title, artist, status, id, artwork; bool control{}, next{}, previous{}, play{}, pause{}; };
+struct Track { std::string title, artist, status, id, artwork; bool control{}, next{}, previous{}, play{}, pause{}; float volume{-1.f}; };
 class Mpris {
     DBusConnection *bus_{};
 public:

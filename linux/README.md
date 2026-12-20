@@ -16,13 +16,13 @@ isolated automated coverage and headless title verification of the radio wheel. 
   registry identities, native availability and UI widget identities are checked.
   An unsupported layout is refused before audio takeover.
 - Spotify desktop with MPRIS, PipeWire and WirePlumber default metadata.
-  PipeWire captures Spotify into a private silent sink. Processed PCM is sent
+  PipeWire captures Spotify into a private silent sink. By default, PCM is sent
   through PengVIn's streaming audio API and follows PengVIn's output device.
   During screen sharing, direct captures targeting Spotify are disconnected
   while the mod owns its route, so music reaches the share through the game
   with the game's volume and pause controls. Surviving capture links are
   restored when ownership ends; manual routing changes are respected.
-  Other media players, local files and overlays are deferred.
+  The backend also recognizes ytm-rs over MPRIS. Run one supported player at a time.
 
 The Rust adapter uses the pinned `pengvin-mod` SDK in `vendor/pengvin-mod`;
 provenance and source checksums are in `vendor/pengvin-mod/PROVENANCE.md` and
@@ -97,6 +97,30 @@ Focus loss and stale commands cancel queued actions.
 Current PengVIn uses `.pengvin/data/spotify-radio/` inside the mods folder for
 route recovery (`routes` and an exclusive `routes.lock`). Two instances cannot
 own the same recovery journal.
+
+## Optional native radio audio
+
+To try native injection on title 1.0.2.1, create an empty file named
+`native-radio.enabled` in the mod's data directory and restart the game.
+The packaged library uses `.pengvin/data/spotify-radio/` under the mods
+folder. A standalone library named `libspotify_radio.so` may instead use
+`.pengvin/data/libspotify_radio/`. Use the directory containing `routes.lock`.
+Remove the marker and restart to return to host streaming.
+
+PipeWire captures 48 kHz float stereo. The adapter copies the Worldwide FM
+music descriptor into a private station and replaces decoded packets only
+after checking the station, player, lane and output buffer. The game's
+radio mixer then handles the audio. The original station remains available.
+If the native tap, signatures or music template are unavailable at startup,
+the adapter keeps host streaming on otherwise supported builds. A failed
+packet ownership check leaves that packet unchanged, so template audio can
+be audible if the game changes its decoder layout.
+
+The native path saves its level estimate in `norm-power`. The radio menu
+shows title and artist separately and preserves the game's OFF indicator.
+For diagnostic counters and startup timing, create `apu-probe.enabled` in
+the same directory and restart. Remove it after testing to disable the
+extra per-stream measurements and logs.
 
 ## Ownership and shutdown
 

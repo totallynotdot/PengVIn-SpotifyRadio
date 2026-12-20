@@ -1,18 +1,32 @@
 use super::*;
 use pengvin_mod::hud::Panel;
 use std::{cell::RefCell, collections::BTreeMap, mem::MaybeUninit};
-thread_local! {static MEMORY:RefCell<BTreeMap<usize,u8>>=RefCell::default();}
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static MEMORY: RefCell<BTreeMap<usize,u8>> = RefCell::default();
+    pub(super) static CHANGE_AFTER_READ: RefCell<Option<(usize, u32)>> = const { RefCell::new(None) };
+}
+pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
 const BASE: usize = 0x140000000;
 unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
     MEMORY.with(|m| {
-        let m = m.borrow();
+        let mut m = m.borrow_mut();
         for i in 0..len {
             let Some(v) = m.get(&(address + i)) else {
                 return false;
             };
             unsafe { *out.add(i) = *v };
         }
+        CHANGE_AFTER_READ.with(|change| {
+            let mut change = change.borrow_mut();
+            if let Some((at, value)) = *change
+                && address == at
+            {
+                for (i, byte) in value.to_le_bytes().iter().enumerate() {
+                    m.insert(at + i, *byte);
+                }
+                *change = None;
+            }
+        });
         true
     })
 }
@@ -172,6 +186,76 @@ fn streams_api() -> Streams {
         )
     }
 }
+// World extension doubles for tests. `world_get_all` reports no entities so the
+// on-foot table-radio scan finds nothing and the existing expectations hold.
+extern "C" fn world_filter_register(_: pengvin_mod::session::ScriptStartFilterFn, _: usize) -> u64 {
+    0
+}
+extern "C" fn world_unregister(_: u64) -> bool {
+    false
+}
+extern "C" fn world_set_bare(_: usize, _: bool) {}
+unsafe extern "C" fn world_command_register(
+    _: *const u8,
+    _: usize,
+    _: pengvin_mod::session::CommandFn,
+    _: usize,
+) -> u64 {
+    0
+}
+extern "C" fn world_farewell_register(_: pengvin_mod::session::FarewellFn, _: usize) -> u64 {
+    0
+}
+unsafe extern "C" fn world_get_all_none(_: u32, _: *mut [u64; 2], _: usize) -> usize {
+    0
+}
+extern "C" fn world_entity_ptr(_: u64, _: u64) -> usize {
+    0
+}
+unsafe extern "C" fn world_vfs_register(
+    _: *const u8,
+    _: usize,
+    _: u64,
+    _: *const u8,
+    _: usize,
+) -> u64 {
+    0
+}
+extern "C" fn world_pre_upscale_register(
+    _: pengvin_mod::session::PreUpscaleHookFn,
+    _: usize,
+) -> u64 {
+    0
+}
+fn world_api() -> WorldExt {
+    WorldExt {
+        ctx: 0,
+        register_script_start_filter: world_filter_register,
+        unregister_script_start_filter: world_unregister,
+        set_bare_content: world_set_bare,
+        register_command: world_command_register,
+        unregister_command: world_unregister,
+        register_farewell: world_farewell_register,
+        unregister_farewell: world_unregister,
+        world_get_all: world_get_all_none,
+        entity_ptr: world_entity_ptr,
+        vfs_register_override: world_vfs_register,
+        vfs_unregister_override: world_unregister,
+        register_pre_upscale: world_pre_upscale_register,
+        unregister_pre_upscale: world_unregister,
+    }
+}
+// APU PCM tap doubles. register returns a fixed non-zero handle so the probe
+// reports enabled; the callback is never invoked in unit tests.
+unsafe extern "C" fn apu_register(_: usize, _: pengvin_mod::session::PcmTapFn, _: usize) -> u64 {
+    1
+}
+unsafe extern "C" fn apu_unregister(_: usize, _: u64) -> bool {
+    true
+}
+fn apu_api() -> ApuTap {
+    unsafe { ApuTap::new(0, apu_register, apu_unregister) }
+}
 fn layout() {
     put(
         BASE + 0x4ffe10,
@@ -188,6 +272,14 @@ fn layout() {
             &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b][..],
         ),
         (
+            0x530d3ad,
+            &[0x48, 0x89, 0xf9, 0xe8, 0x7b, 0x38, 0x28, 0xfb][..],
+        ),
+        (
+            0x530d3ea,
+            &[0x48, 0x89, 0xf9, 0xe8, 0x3e, 0x38, 0x28, 0xfb][..],
+        ),
+        (
             0x530d3f2,
             &[0x48, 0x89, 0xf1, 0xe8, 0xe6, 0x01, 0x00, 0x00][..],
         ),
@@ -201,6 +293,25 @@ fn layout() {
             0x22b8850,
             &[
                 0x56, 0x48, 0x83, 0xec, 0x30, 0x8b, 0x02, 0x3d, 0x31, 0xca, 0x44, 0x68,
+            ][..],
+        ),
+        (
+            0x1561cc2,
+            &[
+                0x48, 0x89, 0xda, 0x49, 0x89, 0xf8, 0x88, 0x44, 0x24, 0x20, 0xe8, 0xdf, 2, 0, 0,
+            ][..],
+        ),
+        (
+            0x22b7620,
+            &[
+                0x48, 0x8d, 0x54, 0x24, 0x30, 0x41, 0xb8, 0, 4, 0, 0, 0x48, 0x89, 0xf1, 0xe8, 0xbd,
+                0x52, 0xaf, 2,
+            ][..],
+        ),
+        (
+            0xb853b0,
+            &[
+                0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0xb9, 0x90, 1, 0, 0,
             ][..],
         ),
         (
@@ -272,6 +383,8 @@ fn entry_rejects_short_tables_and_unknown_layouts_and_retains_only_owned_callbac
         ptr::addr_of_mut!((*session).data_dir).write(data.as_ptr());
         ptr::addr_of_mut!((*session).streams).write(streams_api());
         ptr::addr_of_mut!((*session).audio_v25).write(audio_api());
+        ptr::addr_of_mut!((*session).world_ext).write(world_api());
+        ptr::addr_of_mut!((*session).apu).write(apu_api());
         for (size, major, minor, lsize) in [
             (0, 2, 5, LISTENERS_NEEDED),
             (SESSION_NEEDED - 1, 2, 5, LISTENERS_NEEDED),
@@ -417,7 +530,13 @@ unsafe extern "C" fn registry_call(
                 u32::from_le_bytes(descriptor[12..16].try_into().unwrap()),
                 EXPECTED_ORDER.with(|v| v.get())
             );
-            assert_eq!(&descriptor[0x3c..0x40], &[0; 4]);
+            if EXPECTED_ORDER.with(|v| v.get()) == 24001 {
+                assert_eq!(&descriptor[0x3c..0x40], &1u32.to_le_bytes());
+                put(NEW_STATION + 0x360, &args[1].to_le_bytes());
+                put(NEW_STATION + 0x651, &[0]);
+            } else {
+                assert_eq!(&descriptor[0x3c..0x40], &[0; 4]);
+            }
         }
         0x242ecb0 => assert_eq!(args, &[NEW_STATION as u64]),
         _ => panic!("unexpected title call {at:x}"),
@@ -439,6 +558,8 @@ pub(super) fn registry_services() -> Services {
         input: unsafe { InputExt::new(0, block, pad_state, in_view, subscribe, unsubscribe) },
         streams: streams_api(),
         audio: audio_api(),
+        world: world_api(),
+        apu: apu_api(),
         resolve: registry_resolve,
         invoke: registry_invoke,
         data: CString::new("unused").unwrap(),
@@ -561,6 +682,29 @@ fn unlock(s: &Services, slot: usize, destination: usize) {
         &(s.u32(MANAGER + 0x964).unwrap() + 1).to_le_bytes(),
     );
 }
+#[test]
+fn native_music_uses_worldwide_even_after_a_higher_order_unlock() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    registry_fixture();
+    let s = registry_services();
+    let station = s.ptr(MANAGER + 0x40 + 21 * 8).unwrap();
+    let data = s.ptr(station + 0x360).unwrap();
+    put(data + 8, &0xacbc6409u32.to_le_bytes());
+    put(data + 0x3c, &1u32.to_le_bytes());
+    put(data + 80, &[0; 4]);
+    unlock(&s, 22, 0);
+    EXPECTED_ORDER.with(|v| v.set(24001));
+    let mut title = title::Title::validate(&s).unwrap();
+    title.native_music = true;
+    assert_eq!(title.register(&s), Ok(true));
+    assert!(title.native_music && crate::native::is_active());
+    assert_eq!(s.u32(data + 8), Some(0xacbc6409));
+    assert_eq!(s.u32(data + 12), Some(23000));
+    crate::native::stop();
+    title.restore(&s);
+    EXPECTED_ORDER.with(|v| v.set(24000));
+}
+
 #[test]
 fn secret_unlocks_preserve_registration_and_live_cleanup() {
     let _guard = TEST_LOCK.lock().unwrap();
@@ -687,4 +831,412 @@ fn registration_observes_sort_completed_under_radio_lock() {
     assert!(!REORDER_ON_LOCK.with(|v| v.get()));
     assert_eq!(s.ptr(MANAGER + 0x40 + 23 * 8), Some(title.station));
     assert_eq!(s.u32(MANAGER + 0x964), Some(24));
+}
+// ---- Audio-source handle decode (probe) ----
+// Handle layout per resolver 0x144da31b0: [+0] u32 generation, [+4] u16 index
+// (& 0x7ff), [+6] byte pool (& 0xf), bit 0x10 selects the alt generation table.
+mod handle {
+    use crate::title::{HandleStatus, decode_handle};
+
+    fn raw(generation: u32, index: u16, pool_byte: u8) -> [u8; 8] {
+        let g = generation.to_le_bytes();
+        let i = index.to_le_bytes();
+        [g[0], g[1], g[2], g[3], i[0], i[1], pool_byte, 0]
+    }
+
+    #[test]
+    fn exterior_level_uses_selected_bank_and_rejects_recycled_handles() {
+        use super::{BASE, put, registry_services};
+        let s = registry_services();
+        let receiver = BASE + 0x210000;
+        let pools = BASE + 0x300000;
+        let slots = BASE + 0x400000;
+        let params = BASE + 0x500000;
+        let address = receiver + 0x338;
+        put(address, &raw(123, 2, 0x11));
+        put(BASE + 0xab73aa0, &pools.to_le_bytes());
+        put(BASE + 0xab73a88, &0x200u32.to_le_bytes());
+        put(BASE + 0xab73a8c, &0x600u32.to_le_bytes());
+        let generation = pools + 0x8ad0 + 0x7608 + 8;
+        put(generation, &123u32.to_le_bytes());
+        put(pools + 0x8ad0 + 0x8ab8, &slots.to_le_bytes());
+        put(slots + 0x400 + 0x7e, &[3]);
+        put(slots + 0x400 + 0xd4, &5u16.to_le_bytes());
+        put(pools + 3 * 0x8ad0 + 0x8ac0, &params.to_le_bytes());
+        let selector = BASE + 0x764e82c;
+        let levels = params + 5 * 0x600 + 0x3aa;
+        put(levels, &0x4800u16.to_le_bytes());
+        put(levels + 3 * 0xa0, &0xc600u16.to_le_bytes());
+        let h = s.read_handle(address);
+        assert!(matches!(h, HandleStatus::Valid { .. }));
+        put(selector, &0u32.to_le_bytes());
+        assert_eq!(s.exterior_db(address, h), Some(8.0));
+        put(selector, &3u32.to_le_bytes());
+        assert_eq!(s.exterior_db(address, h), Some(-6.0));
+        put(selector, &4u32.to_le_bytes());
+        assert_eq!(s.exterior_db(address, h), None);
+        put(selector, &0u32.to_le_bytes());
+        for v in [0x7c00u16, 0x7e00, 0x5000] {
+            put(levels, &v.to_le_bytes());
+            assert_eq!(s.exterior_db(address, h), None);
+        }
+        put(levels, &0x4800u16.to_le_bytes());
+        put(generation, &124u32.to_le_bytes());
+        assert_eq!(s.exterior_db(address, h), None);
+        assert_eq!(s.exterior_db(address, s.read_handle(address)), None);
+    }
+
+    #[test]
+    fn oversized_slot_cannot_validate_against_the_other_table() {
+        use super::{BASE, put, registry_services};
+        let s = registry_services();
+        let pools = BASE + 0x600000;
+        put(BASE + 0xab73aa0, &pools.to_le_bytes());
+        put(pools + 0x7608, &123u32.to_le_bytes());
+        put(BASE + 0x210338, &raw(123, 0x500, 0));
+        assert!(matches!(
+            s.read_handle(BASE + 0x210338),
+            HandleStatus::Unverifiable { .. }
+        ));
+    }
+
+    #[test]
+    fn unreadable_when_bytes_missing() {
+        assert_eq!(
+            decode_handle(None, |_, _, _| Some(1)),
+            HandleStatus::Unreadable
+        );
+    }
+
+    #[test]
+    fn sentinels_are_empty() {
+        // generation == 0
+        assert_eq!(
+            decode_handle(Some(raw(0, 3, 2)), |_, _, _| Some(0)),
+            HandleStatus::Empty
+        );
+        // index == 0x7ff
+        assert_eq!(
+            decode_handle(Some(raw(5, 0x7ff, 2)), |_, _, _| Some(5)),
+            HandleStatus::Empty
+        );
+        // pool == 0xf
+        assert_eq!(
+            decode_handle(Some(raw(5, 3, 0x0f)), |_, _, _| Some(5)),
+            HandleStatus::Empty
+        );
+    }
+
+    #[test]
+    fn index_and_generation_are_distinct_fields() {
+        // generation 0xdeadbeef, index 0x123 (within 0x7ff), pool 2.
+        let r = raw(0xdead_beef, 0x123, 2);
+        let got = decode_handle(Some(r), |pool, index, alt| {
+            assert_eq!((pool, index, alt), (2, 0x123, false));
+            Some(0xdead_beef)
+        });
+        assert_eq!(
+            got,
+            HandleStatus::Valid {
+                pool: 2,
+                index: 0x123,
+                generation: 0xdead_beef
+            }
+        );
+    }
+
+    #[test]
+    fn index_is_masked_to_11_bits() {
+        // High bits above 0x7ff must be dropped from the index.
+        let r = raw(7, 0xf123, 1);
+        let got = decode_handle(Some(r), |_, index, _| {
+            assert_eq!(index, 0x123);
+            Some(7)
+        });
+        assert!(matches!(got, HandleStatus::Valid { index: 0x123, .. }));
+    }
+
+    #[test]
+    fn pool_flag_0x10_selects_alt_generation_table() {
+        // Pool nibble 3 with the 0x10 bit set -> alt table requested.
+        let r = raw(9, 4, 0x13);
+        let got = decode_handle(Some(r), |pool, _, alt| {
+            assert_eq!((pool, alt), (3, true));
+            Some(9)
+        });
+        assert!(matches!(got, HandleStatus::Valid { pool: 3, .. }));
+        // Without the bit, alt is false.
+        let r2 = raw(9, 4, 0x03);
+        let got2 = decode_handle(Some(r2), |_, _, alt| {
+            assert!(!alt);
+            Some(9)
+        });
+        assert!(matches!(got2, HandleStatus::Valid { .. }));
+    }
+
+    #[test]
+    fn stale_when_stored_generation_differs() {
+        let r = raw(0x1000, 10, 2);
+        assert_eq!(
+            decode_handle(Some(r), |_, _, _| Some(0x2000)),
+            HandleStatus::Stale {
+                pool: 2,
+                index: 10,
+                generation: 0x1000
+            }
+        );
+    }
+
+    #[test]
+    fn unverifiable_when_generation_table_unreadable() {
+        let r = raw(0x1000, 10, 2);
+        assert_eq!(
+            decode_handle(Some(r), |_, _, _| None),
+            HandleStatus::Unverifiable {
+                pool: 2,
+                index: 10,
+                generation: 0x1000
+            }
+        );
+    }
+}
+
+// ---- resolve_sound_object against mock memory ----
+// Lay out the audio pool so a Valid handle resolves to an object with a vtable,
+// then assert read_handle + resolve_sound_object agree and that a generation
+// mismatch (recycle) and out-of-bounds are handled without any game call.
+mod sound_object {
+    use super::*;
+    use crate::title::{HandleStatus, SoundObject};
+
+    const POOLS: usize = BASE + 0x0b00_0000; // pool-base array target
+    const OBJ_ARRAY: usize = BASE + 0x0b10_0000;
+    const VTABLE: usize = BASE + 0x0600_0000; // inside the image so RVAs resolve
+    const POOL: u8 = 4;
+    const INDEX: u16 = 122;
+    const GEN: u32 = 0xac32;
+    const STRIDE: u32 = 0x100;
+
+    fn layout_pool(generation: u32) {
+        // *(BASE+0xab73aa0) = POOLS ; stride *(BASE+0xab73a88) = STRIDE.
+        put(BASE + 0xab73aa0, &(POOLS as u64).to_le_bytes());
+        put(BASE + 0xab73a88, &STRIDE.to_le_bytes());
+        // Generation table at POOLS + pool*0x8ad0 + 0x6208 + idx*4 = gen.
+        let header = POOLS + usize::from(POOL) * 0x8ad0;
+        put(
+            header + 0x6208 + usize::from(INDEX) * 4,
+            &generation.to_le_bytes(),
+        );
+        // Object array pointer at header + 0x8ab8.
+        put(header + 0x8ab8, &(OBJ_ARRAY as u64).to_le_bytes());
+        // Object at OBJ_ARRAY + idx*STRIDE ; its vtable at object+0.
+        let object = OBJ_ARRAY + usize::from(INDEX) * STRIDE as usize;
+        put(object, &(VTABLE as u64).to_le_bytes());
+        // Vtable entries +0x00/+0x10/+0x18 -> code addresses inside the image.
+        put(VTABLE, &((BASE + 0x1834010) as u64).to_le_bytes());
+        put(VTABLE + 0x10, &((BASE + 0x526a090) as u64).to_le_bytes());
+        put(VTABLE + 0x18, &((BASE + 0x1f739d0) as u64).to_le_bytes());
+    }
+
+    fn put_handle(address: usize, generation: u32, index: u16, pool_byte: u8) {
+        let g = generation.to_le_bytes();
+        let i = index.to_le_bytes();
+        put(address, &[g[0], g[1], g[2], g[3], i[0], i[1], pool_byte, 0]);
+    }
+
+    #[test]
+    fn valid_handle_resolves_object_and_method_rvas() {
+        let s = registry_services();
+        let addr = BASE + 0x0b30_0000;
+        layout_pool(GEN);
+        put_handle(addr, GEN, INDEX, POOL);
+        assert_eq!(
+            s.read_handle(addr),
+            HandleStatus::Valid {
+                pool: POOL,
+                index: INDEX,
+                generation: GEN
+            }
+        );
+        let object = OBJ_ARRAY + usize::from(INDEX) * STRIDE as usize;
+        match s.resolve_sound_object(addr, s.read_handle(addr)) {
+            SoundObject::Resolved {
+                object: o,
+                vtable_rva,
+                vm0_rva,
+                vm10_rva,
+                vm18_rva,
+                ..
+            } => {
+                assert_eq!(o, object);
+                assert_eq!(vtable_rva, Some(0x6000000));
+                assert_eq!(vm0_rva, Some(0x1834010));
+                assert_eq!(vm10_rva, Some(0x526a090));
+                assert_eq!(vm18_rva, Some(0x1f739d0));
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_handle_when_input_not_valid() {
+        let s = registry_services();
+        assert_eq!(
+            s.resolve_sound_object(BASE + 0x0b30_0100, HandleStatus::Empty),
+            SoundObject::NoHandle
+        );
+    }
+
+    #[test]
+    fn recycled_when_generation_changes_before_recheck() {
+        let s = registry_services();
+        let addr = BASE + 0x0b30_0200;
+        layout_pool(GEN);
+        put_handle(addr, GEN, INDEX, POOL);
+        let handle = s.read_handle(addr);
+        assert!(matches!(handle, HandleStatus::Valid { .. }));
+        // Simulate a recycle: the slot's stored generation advances, so the
+        // handle word no longer matches on re-check.
+        let header = POOLS + usize::from(POOL) * 0x8ad0;
+        put(
+            header + 0x6208 + usize::from(INDEX) * 4,
+            &(GEN + 1).to_le_bytes(),
+        );
+        assert_eq!(s.resolve_sound_object(addr, handle), SoundObject::Recycled);
+    }
+
+    #[test]
+    fn unreadable_when_object_pointer_missing() {
+        let s = registry_services();
+        let addr = BASE + 0x0b30_0300;
+        layout_pool(GEN);
+        put_handle(addr, GEN, INDEX, POOL);
+        let handle = s.read_handle(addr);
+        // Remove the object-array pointer so the object cannot be located.
+        let header = POOLS + usize::from(POOL) * 0x8ad0;
+        MEMORY.with(|m| {
+            let mut m = m.borrow_mut();
+            for b in 0..8 {
+                m.remove(&(header + 0x8ab8 + b));
+            }
+        });
+        assert_eq!(
+            s.resolve_sound_object(addr, handle),
+            SoundObject::Unreadable
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_index_rejected() {
+        // resolve_sound_object rejects idx >= 0x500 regardless of pool layout.
+        let s = registry_services();
+        let addr = BASE + 0x0b30_0400;
+        layout_pool(GEN);
+        let handle = HandleStatus::Valid {
+            pool: POOL,
+            index: 0x600,
+            generation: GEN,
+        };
+        assert_eq!(
+            s.resolve_sound_object(addr, handle),
+            SoundObject::Unreadable
+        );
+    }
+}
+
+pub(super) mod decoder_owner {
+    use super::*;
+    const ARRAY: usize = BASE + 0xc000000;
+    const BITS: usize = BASE + 0x9aeb630;
+    const IDX: usize = 293;
+    const OWNER: usize = ARRAY + IDX * 0x300;
+    const SOUND: usize = BASE + 0xc100000;
+    const DEC: usize = BASE + 0xc200000;
+    const VT: usize = BASE + 0x65f4730;
+    const ACTIVE: usize = BITS + (IDX / 32) * 4;
+
+    pub(crate) fn fixture() -> Services {
+        MEMORY.with(|m| m.borrow_mut().clear());
+        put(SOUND + 0x21c, &(IDX as u16).to_le_bytes());
+        put(BASE + 0x9af29f8, &ARRAY.to_le_bytes());
+        put(BASE + 0x9af2a04, &0x300u32.to_le_bytes());
+        put(BASE + 0x9af2a00, &320u32.to_le_bytes());
+        put(BITS, &[0; 40]);
+        put(ACTIVE, &(1u32 << (IDX % 32)).to_le_bytes());
+        put(OWNER, &(BASE + 0x65f4e20).to_le_bytes());
+        put(OWNER + 0x114, &((1u32 << 25) | (11 << 17)).to_le_bytes());
+        put(OWNER + 0x60, &DEC.to_le_bytes());
+        put(OWNER + 0x78, &2u16.to_le_bytes());
+        put(DEC, &VT.to_le_bytes());
+        put(VT + 0x28, &(BASE + 0x4e641f0).to_le_bytes());
+        put(VT + 0xa0, &(BASE + 0x4e64b10).to_le_bytes());
+        put(DEC + 8, &11u32.to_le_bytes());
+        put(DEC + 0xdc, &48000u32.to_le_bytes());
+        put(DEC + 0xe0, &2u32.to_le_bytes());
+        put(DEC + 0x5b58, &98u32.to_le_bytes());
+        registry_services()
+    }
+
+    #[test]
+    fn candidate_and_stereo_control_use_real_rdata_and_an_index_above_255() {
+        let s = fixture();
+        let c = s.sound_candidate(SOUND, 0x300);
+        assert_eq!((c.status, c.lane, c.channels), ("opus", Some(98), Some(2)));
+        assert_eq!(s.stereo_owners(), Some(vec![(IDX as u16, 98)]));
+        put(DEC + 0xe0, &1u32.to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "format-mismatch");
+        put(OWNER + 0x78, &1u16.to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).channels, Some(1));
+        assert_eq!(s.stereo_owners(), Some(vec![]));
+    }
+
+    #[test]
+    fn rejects_inactive_and_unrelated_owners() {
+        let s = fixture();
+        put(OWNER, &(BASE + 0x65f4e28).to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "other-owner");
+        put(ACTIVE, &0u32.to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "inactive");
+        assert_eq!(s.stereo_owners(), Some(vec![]));
+    }
+
+    #[test]
+    fn shared_tick_method_is_insufficient() {
+        let s = fixture();
+        put(VT + 0xa0, &(BASE + 0x5f40510).to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "other-decoder");
+        assert_eq!(s.stereo_owners(), Some(vec![]));
+    }
+
+    #[test]
+    fn out_of_bounds_and_sentinel_are_distinct() {
+        let s = fixture();
+        assert_eq!(s.sound_candidate(SOUND, 0x21d).status, "unreadable");
+        put(SOUND + 0x21c, &320u16.to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "out-of-range");
+        put(SOUND + 0x21c, &u16::MAX.to_le_bytes());
+        assert_eq!(s.sound_candidate(SOUND, 0x300).status, "empty");
+        put(BASE + 0x9af2a04, &0u32.to_le_bytes());
+        assert_eq!(s.stereo_owners(), None);
+    }
+
+    #[test]
+    fn lane_must_be_allocated_and_fit_the_title_limit() {
+        let s = fixture();
+        for lane in [u32::MAX, 256, 2000] {
+            put(DEC + 0x5b58, &lane.to_le_bytes());
+            assert_eq!(s.sound_candidate(SOUND, 0x300).lane, None);
+            assert_eq!(s.stereo_owners(), Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn mid_read_lane_and_active_bit_changes_drop_the_candidate() {
+        for (addr, new_value) in [(DEC + 0x5b58, 12), (ACTIVE, 0), (SOUND + 0x21c, 2)] {
+            let s = fixture();
+            CHANGE_AFTER_READ.with(|v| *v.borrow_mut() = Some((addr, new_value)));
+            let c = s.sound_candidate(SOUND, 0x300);
+            assert_eq!((c.status, c.lane), ("changed", None));
+        }
+    }
 }

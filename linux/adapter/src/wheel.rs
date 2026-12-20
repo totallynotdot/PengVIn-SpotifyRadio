@@ -2,15 +2,15 @@
 // The title owns layout and text. The host paints artwork into the empty radio
 // sprite's measured rectangle, clipped to the title's scrolling viewport.
 use crate::{
-    LIFETIME, Services,
-    backend::{Info, PAUSED, WHEEL, now, radio_on, spotify_radio_artwork},
+    LIFETIME, SERVICES, Services,
+    backend::{Info, PAUSED, VALID, WHEEL, radio_on, spotify_radio_artwork},
     title::HOOK_GATE,
 };
 use pengvin_mod::hud::Overlay;
 use std::{
     cell::RefCell,
     ffi::c_void,
-    sync::{Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 const SCREEN: u32 = 0x2c790e9c;
 const TEXT: usize = 0x61a2c90;
@@ -59,8 +59,9 @@ struct Registry {
     fields: [Option<usize>; 3],
     list: usize,
     images: Vec<usize>,
+    motion: Mutex<Motion>,
 }
-thread_local! { static REGISTRY:RefCell<Option<Registry>>=const {RefCell::new(None)}; }
+thread_local! { static REGISTRY:RefCell<Option<Arc<Registry>>>=const {RefCell::new(None)}; }
 fn widget(s: &Services, r: &Registry, index: usize, class: usize, name: u32) -> Option<usize> {
     if index >= r.count {
         return None;
@@ -100,6 +101,7 @@ pub fn fields(
             fields: [None; 3],
             list: 0,
             images: Vec::new(),
+            motion: Mutex::default(),
         };
         for i in 0..count {
             let Some(w) = s.ptr(slots + i * 8) else {
@@ -124,7 +126,7 @@ pub fn fields(
         }
         r.fields[0]?;
         let fields = r.fields;
-        *cache = Some(r);
+        *cache = Some(Arc::new(r));
         Some(fields)
     })
 }
@@ -132,9 +134,9 @@ pub fn fields(
 struct Tile {
     rect: Rect,
     clip: Rect,
+    pitch: f32,
     selected: bool,
     visible: bool,
-    at: u64,
 }
 fn visible(s: &Services, mut w: usize, root: usize) -> bool {
     // The native UI forwards +0x155 to its render object's visibility setter
@@ -180,22 +182,26 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        if empty.replace((w, content)).is_some() {
+        // A wraparound copy outside the viewport is not a second visible
+        // station. Never choose between two empty cells inside the viewport.
+        let mut rect = Rect::read(s, content)?;
+        rect.x += scroll.x - clip.x;
+        rect.y += scroll.y - clip.y;
+        if rect.x >= clip.x + clip.w || rect.x + rect.w <= clip.x {
+            continue;
+        }
+        if empty.replace((w, rect)).is_some() {
             return None;
         }
     }
-    let (image, content) = empty?;
-    let mut rect = Rect::read(s, content)?;
-    // Children retain their layout origin while the carousel scrolls its list.
-    rect.x += scroll.x - clip.x;
-    rect.y += scroll.y - clip.y;
+    let (image, rect) = empty?;
     let selected = (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.;
     Some(Tile {
         rect: rect.normalized(root)?,
         clip: clip.normalized(root)?,
+        pitch: (clip.w - clip.h) / (4. * root.w),
         selected,
         visible: visible(s, image, r.context + 0x18),
-        at: now(),
     })
 }
 pub fn selected(s: &Services, context: usize) -> Option<bool> {
@@ -206,18 +212,189 @@ pub fn selected(s: &Services, context: usize) -> Option<bool> {
         Some(tile(s, r)?.selected)
     })
 }
-pub fn update(s: &Services, context: usize) -> Option<bool> {
-    let tile = REGISTRY.with(|r| {
-        let r = r.borrow();
-        let r = r.as_ref()?;
-        (r.context == context).then_some(())?;
-        tile(s, r)
-    });
-    if let Ok(mut art) = ART.try_lock() {
-        art.tile = tile.unwrap_or_default();
-    }
-    tile.map(|t| t.selected)
+// The game may leave the menu idle for seconds. Share only the registry
+// identity and indices, and resolve the current visible rect at draw time.
+static MENU: Mutex<Option<Arc<Registry>>> = Mutex::new(None);
+// A five-cell viewport has four steps between its outer cell centers.
+// Track the unique empty cell, not a station index that wraps at the ends.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Direction {
+    #[default]
+    Still,
+    Enter,
+    Leave,
 }
+#[derive(Default)]
+struct Motion {
+    offset: Option<f32>,
+    direction: Direction,
+}
+impl Motion {
+    fn observe(&mut self, t: Option<Tile>) -> Direction {
+        let Some(t) = t else {
+            *self = Self::default();
+            return Direction::Still;
+        };
+        let pitch = t.pitch;
+        if pitch <= 0. {
+            *self = Self::default();
+            return Direction::Still;
+        }
+        let offset = ((t.rect.x + t.rect.w * 0.5) - (t.clip.x + t.clip.w * 0.5)) / pitch;
+        let distance = offset.abs();
+        let old = self.offset.replace(offset);
+        self.direction = match old {
+            _ if t.selected || distance >= 0.995 => Direction::Still,
+            // Rapid scrolling may cross the center without sampling selection.
+            Some(d) if d * offset < 0. => Direction::Leave,
+            Some(d) if distance < d.abs() - 0.0001 => Direction::Enter,
+            Some(d) if distance > d.abs() + 0.0001 => Direction::Leave,
+            _ => self.direction,
+        };
+        self.direction
+    }
+}
+
+fn movement(s: &Services, r: &Registry) -> Direction {
+    let t = live_tile(s, r);
+    r.motion
+        .lock()
+        .map(|mut m| m.observe(t))
+        .unwrap_or_default()
+}
+
+pub fn transition(s: &Services, context: usize) -> Direction {
+    REGISTRY.with(|cache| {
+        let r = cache.borrow();
+        r.as_ref()
+            .filter(|r| r.context == context)
+            .map(|r| movement(s, r))
+            .unwrap_or_default()
+    })
+}
+
+// A station change can clear the title before the first scroll step.
+pub fn title_position(s: &Services, context: usize) -> Option<(bool, bool)> {
+    REGISTRY.with(|cache| {
+        let cached = cache.borrow();
+        let r = cached.as_ref().filter(|r| r.context == context)?;
+        let t = live_tile(s, r)?;
+        let dx = t.rect.x + t.rect.w * 0.5 - (t.clip.x + t.clip.w * 0.5);
+        Some((
+            t.selected,
+            t.pitch > 0. && (dx.abs() / t.pitch - 1.).abs() < 0.005,
+        ))
+    })
+}
+
+// Observed empty name is 10x30, normal Spotify is 187x88 in UI units.
+pub fn collapsed_title(s: &Services, w: usize) -> bool {
+    Rect::read(s, w).is_some_and(|b| (1.0..=14.).contains(&b.w) && (24.0..=36.).contains(&b.h))
+}
+
+// Only the two neighboring full-size name boxes seen in the carousel
+// trace (310 and 330 UI units) need an extra measure on rapid entry.
+pub fn neighbor_width(s: &Services, w: usize) -> bool {
+    Rect::read(s, w).is_some_and(|b| {
+        (b.h - 88.).abs() <= 1. && ((b.w - 310.).abs() <= 1. || (b.w - 330.).abs() <= 1.)
+    })
+}
+
+// Cached format/copy calls can run on a different thread from layout.
+pub fn current_song(s: &Services, w: usize) -> bool {
+    let Some(r) = MENU.lock().ok().and_then(|m| m.clone()) else {
+        return false;
+    };
+    s.ptr(r.context + 0x12e8) == Some(r.slots)
+        && s.u32(r.context + 0x12e4) == Some(r.count as u32)
+        && r.fields[1].and_then(|i| widget(s, &r, i, TEXT, NAMES[1])) == Some(w)
+}
+
+pub fn centered_row(s: &Services, w: usize) -> Option<usize> {
+    let r = MENU.lock().ok()?.clone()?;
+    let row =
+        (1..=2).find(|&i| r.fields[i].and_then(|j| widget(s, &r, j, TEXT, NAMES[i])) == Some(w))?;
+    live_tile(s, &r)?.selected.then_some(row - 1)
+}
+
+pub fn adjacent_row(s: &Services, w: usize, label: usize) -> Option<usize> {
+    let r = MENU.lock().ok()?.clone()?;
+    if widget(s, &r, r.fields[0]?, TEXT, NAMES[0])? != label {
+        return None;
+    }
+    let t = live_tile(s, &r)?;
+    let dx = t.rect.x + t.rect.w * 0.5 - (t.clip.x + t.clip.w * 0.5);
+    if t.pitch <= 0. || (dx.abs() / t.pitch - 1.).abs() >= 0.005 {
+        return None;
+    }
+    (1..=2)
+        .find(|&i| r.fields[i].and_then(|j| widget(s, &r, j, TEXT, NAMES[i])) == Some(w))
+        .map(|i| i - 1)
+}
+
+pub fn moving_field(s: &Services, w: usize) -> Option<(usize, Direction, bool)> {
+    let r = MENU.lock().ok()?.clone()?;
+    let field = r.fields.iter().enumerate().position(|(i, index)| {
+        index.is_some_and(|j| widget(s, &r, j, TEXT, NAMES[i]) == Some(w))
+    })?;
+    let direction = movement(s, &r);
+    (direction != Direction::Still).then(|| (field, direction, off_style(s, &r)))
+}
+
+pub fn update(context: usize) {
+    REGISTRY.with(|cache| {
+        let mut local = cache.borrow_mut();
+        let Some(r) = local.as_mut().filter(|r| r.context == context) else {
+            return;
+        };
+        if let Ok(mut menu) = MENU.lock() {
+            // Layout workers alternate between frames. Reuse the same motion
+            // history only when both scans identify the same carousel.
+            if let Some(shared) = menu.as_ref()
+                && shared.context == r.context
+                && shared.slots == r.slots
+                && shared.count == r.count
+                && shared.fields == r.fields
+                && shared.list == r.list
+                && shared.images == r.images
+            {
+                if !Arc::ptr_eq(shared, r) {
+                    *r = Arc::clone(shared);
+                }
+            } else {
+                *menu = Some(Arc::clone(r));
+            }
+        }
+    });
+}
+
+fn live_tile(s: &Services, r: &Registry) -> Option<Tile> {
+    if s.ptr(r.context.checked_add(0x12e8)?)? != r.slots
+        || s.u32(r.context.checked_add(0x12e4)?)? as usize != r.count
+    {
+        return None;
+    }
+    let t = tile(s, r)?;
+    t.visible.then_some(t)
+}
+
+pub fn preview(s: &Services, context: usize) -> bool {
+    REGISTRY.with(|cache| {
+        let cache = cache.borrow();
+        let Some(r) = cache.as_ref().filter(|r| r.context == context) else {
+            return false;
+        };
+        live_tile(s, r).is_some_and(|t| t.selected) && !off_style(s, r)
+    })
+}
+
+fn off_style(s: &Services, r: &Registry) -> bool {
+    let style = r.fields[1]
+        .and_then(|i| widget(s, r, i, TEXT, NAMES[1]))
+        .and_then(|w| s.u32(w + 0x12c));
+    matches!(style, None | Some(0x44fe7615))
+}
+
 struct Art {
     revision: u64,
     bytes: Vec<u8>,
@@ -225,11 +402,10 @@ struct Art {
     cover: bool,
     logo: bool,
     flags: u32,
-    tile: Tile,
 }
 impl Art {
-    fn image_key(&self) -> u64 {
-        if radio_on(self.flags) && self.cover {
+    fn image_key(&self, off: bool) -> u64 {
+        if !off && self.cover {
             COVER_KEY
         } else {
             LOGO_KEY
@@ -243,47 +419,33 @@ static ART: Mutex<Art> = Mutex::new(Art {
     cover: false,
     logo: false,
     flags: 0,
-    tile: Tile {
-        rect: Rect {
-            x: 0.,
-            y: 0.,
-            w: 0.,
-            h: 0.,
-        },
-        clip: Rect {
-            x: 0.,
-            y: 0.,
-            w: 0.,
-            h: 0.,
-        },
-        selected: false,
-        visible: false,
-        at: 0,
-    },
 });
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
-    let Ok(mut art) = ART.try_lock() else { return };
-    art.flags = flags;
-    // Retain the cache for power-on, but show the logo while powered off.
-    if !radio_on(flags) {
-        return;
+    // Only the tick thread publishes revisions. Do not hold the renderer's
+    // lock across a backend call or allocation.
+    let revision = {
+        let Ok(mut art) = ART.try_lock() else { return };
+        art.flags = flags;
+        if !radio_on(flags) && flags & (WHEEL | VALID) != WHEEL | VALID {
+            return;
+        }
+        let Some(info) = info else { return };
+        if art.revision == info.artwork_revision {
+            return;
+        }
+        info.artwork_revision
+    };
+    let n = unsafe { spotify_radio_artwork(runtime, revision, std::ptr::null_mut(), 0) };
+    let mut bytes = Vec::new();
+    if (1..=4 * 1024 * 1024).contains(&n) {
+        bytes.resize(n, 0);
+        if unsafe { spotify_radio_artwork(runtime, revision, bytes.as_mut_ptr(), n) } != n {
+            return;
+        }
     }
-    let Some(info) = info else { return };
-    if art.revision == info.artwork_revision {
-        return;
-    }
-    art.revision = info.artwork_revision;
-    art.bytes.clear();
-    if info.title[0] == 0 && info.artist[0] == 0 {
-        return;
-    }
-    let n = unsafe { spotify_radio_artwork(runtime, art.revision, std::ptr::null_mut(), 0) };
-    if n == 0 || n > 4 * 1024 * 1024 {
-        return;
-    }
-    let mut bytes = vec![0; n];
-    if unsafe { spotify_radio_artwork(runtime, art.revision, bytes.as_mut_ptr(), n) } == n {
-        art.bytes = bytes;
+    if let Ok(mut art) = ART.try_lock() {
+        std::mem::swap(&mut art.bytes, &mut bytes);
+        art.revision = revision;
     }
 }
 pub extern "C" fn draw(o: &Overlay) {
@@ -294,14 +456,18 @@ pub extern "C" fn draw(o: &Overlay) {
         if HOOK_GATE.load(Ordering::Acquire) == 0 {
             return;
         }
-        let Ok(mut art) = ART.try_lock() else { return };
-        if art.flags & (WHEEL | PAUSED) != WHEEL
-            || !art.tile.visible
-            || art.tile.at == 0
-            || now().saturating_sub(art.tile.at) > 200_000_000
-        {
+        let Some(s) = SERVICES.get() else { return };
+        let Some(registry) = MENU.lock().ok().and_then(|r| r.clone()) else {
+            return;
+        };
+        let Ok(mut art) = ART.lock() else { return };
+        if art.flags & (VALID | WHEEL | PAUSED) != VALID | WHEEL {
             return;
         }
+        let Some(tile) = live_tile(s, &registry) else {
+            return;
+        };
+        let off = off_style(s, &registry);
         let mut w = 0;
         let mut h = 0;
         unsafe {
@@ -328,8 +494,8 @@ pub extern "C" fn draw(o: &Overlay) {
                     ) != 0;
                 art.uploaded = Some(art.revision);
             }
-            let r = art.tile.rect;
-            let c = art.tile.clip;
+            let r = tile.rect;
+            let c = tile.clip;
             (o.push_clip)(
                 o.ctx,
                 c.x * o.width,
@@ -339,7 +505,7 @@ pub extern "C" fn draw(o: &Overlay) {
             );
             (o.image_draw_memory)(
                 o.ctx,
-                art.image_key(),
+                art.image_key(off),
                 r.x * o.width,
                 r.y * o.height,
                 r.w * o.width,
@@ -370,18 +536,15 @@ mod tests {
             cover: true,
             logo: true,
             flags: on,
-            tile: Tile::default(),
         };
-        assert_eq!(art.image_key(), COVER_KEY);
-        for flags in [on & !POWERED, on & !SELECTED, on & !VALID, 0] {
+        assert_eq!(art.image_key(false), COVER_KEY);
+        for flags in [on & !POWERED, on & !SELECTED, VALID | WHEEL] {
             art.flags = flags;
-            assert_eq!(art.image_key(), LOGO_KEY);
+            assert_eq!(art.image_key(true), LOGO_KEY);
+            assert_eq!(art.image_key(false), COVER_KEY);
         }
-        // Power-on restores an unchanged cover without needing a new revision.
-        art.flags = on;
-        assert_eq!(art.image_key(), COVER_KEY);
         art.cover = false;
-        assert_eq!(art.image_key(), LOGO_KEY);
+        assert_eq!(art.image_key(false), LOGO_KEY);
     }
     fn word(at: usize, v: usize) {
         put(at, &(v as u64).to_le_bytes());
@@ -400,11 +563,14 @@ mod tests {
     }
     #[test]
     fn large_radio_registry_tracks_scrolling_and_refuses_ambiguous_or_recycled_tiles() {
+        let _lock = crate::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s = registry_services();
         let context = 0x900000000;
         let slots = context + 0x10000;
         let count = 2223;
         put(slots, &vec![0; count * 8]);
+        word(context + 0x12e8, slots);
+        number(context + 0x12e4, count as u32);
         let make = |index: usize, class: usize, name: u32| {
             let w = context + 0x20000 + index * 0x400;
             put(w, &[0; 0x220]);
@@ -476,6 +642,59 @@ mod tests {
             assert!(!tile(&s, r.as_ref().unwrap()).unwrap().visible);
             word(viewport + 0x70, context + 0x18);
         });
+        // The same layout snapshot remains valid when idle or scrolling.
+        // Simulate another worker's first scan using a fresh local cache.
+        update(context);
+        let snapshot = REGISTRY.with(|r| r.borrow().clone().unwrap());
+        rect(list, 1060. + 248., 64., 6184., 232.);
+        assert_eq!(movement(&s, &snapshot), Direction::Still);
+        REGISTRY.with(|r| r.replace(None));
+        fields(&s, context, slots, count).unwrap();
+        update(context);
+        assert!(REGISTRY.with(|r| Arc::ptr_eq(r.borrow().as_ref().unwrap(), &snapshot)));
+        rect(list, 1060. + 201., 64., 6184., 232.);
+        assert_eq!(transition(&s, context), Direction::Enter);
+        rect(list, 1060. + 221., 64., 6184., 232.);
+        assert_eq!(movement(&s, &snapshot), Direction::Leave);
+        let check_motion = |x: f32, expected| {
+            rect(list, x, 64., 6184., 232.);
+            assert_eq!(movement(&s, &snapshot), expected);
+            assert_eq!(movement(&s, &snapshot), expected);
+        };
+        use Direction::*;
+        for sign in [-1., 1.] {
+            for (offset, direction) in [
+                (496., Still),
+                (370., Still),
+                (248., Still),
+                (240., Enter),
+                (112., Enter),
+                (0., Still),
+                (8., Leave),
+                (160., Leave),
+                (140., Enter),
+                (178., Leave),
+                (248., Still),
+            ] {
+                check_motion(1060. + offset * sign, direction);
+            }
+        }
+        check_motion(1060. + 370., Still);
+        check_motion(1060. + 120., Enter);
+        check_motion(1060. - 60., Leave);
+        check_motion(1060. - 30., Enter);
+        for (x, expected) in [(564., 1316. / 3.), (812., 1564. / 3.), (1060., 604.)] {
+            rect(list, x, 64., 6184., 232.);
+            let t = live_tile(&s, &snapshot).unwrap();
+            assert!((t.rect.x * 1280. - expected).abs() < 0.01);
+            assert_eq!(t.selected, x == 1060.);
+        }
+        assert!(preview(&s, context));
+        number(s.ptr(slots + 2101 * 8).unwrap() + 0x12c, 0x44fe7615);
+        assert!(!preview(&s, context));
+        word(context + 0x12e8, slots + 8);
+        assert!(live_tile(&s, &snapshot).is_none());
+        word(context + 0x12e8, slots);
         rect(list, 812., 64., 6184., 232.);
         assert_eq!(selected(&s, context), Some(false));
         word(image + 0x178, 42);
@@ -486,6 +705,13 @@ mod tests {
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert!(fields(&s, context, slots, count).is_some());
         assert_eq!(selected(&s, context), None);
+        // An offscreen wraparound sprite must not blank the visible one.
+        let wrap = context + 0x800000;
+        word(duplicate + 0x70, wrap);
+        word(wrap + 0x70, cell);
+        rect(wrap, 5200., 72., 216., 216.);
+        let current = REGISTRY.with(|r| r.borrow().clone().unwrap());
+        assert!(live_tile(&s, &current).is_some());
         word(duplicate + 0x178, 42);
         number(image + 0x130, 77);
         assert_eq!(selected(&s, context), None);

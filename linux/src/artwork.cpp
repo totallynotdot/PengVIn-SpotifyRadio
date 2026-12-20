@@ -73,7 +73,12 @@ Artwork::Artwork() {
     std::call_once(initialized,[]{curl_global_init(CURL_GLOBAL_DEFAULT);});
     worker_=std::thread([this]{run();});
 }
-Artwork::~Artwork() { stop_.store(true); wake_.notify_all(); if(worker_.joinable())worker_.join(); }
+Artwork::~Artwork() {
+    // Publish under the wait mutex so shutdown cannot miss a worker entering wait.
+    { std::lock_guard lock(mutex_); stop_.store(true); }
+    wake_.notify_all();
+    if (worker_.joinable()) worker_.join();
+}
 void Artwork::request(const std::string& key,const std::string& url) {
     std::lock_guard lock(mutex_);
     if (key_==key && url_==url) return;

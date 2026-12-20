@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod apu_probe;
 mod audio;
 mod backend;
 mod input;
 mod metadata;
+mod native;
 mod receiver;
 mod station_label;
+mod table_probe;
 mod title;
 mod wheel;
 use backend::*;
 use pengvin_mod::{
     Host, Install,
-    session::{AudioV25, HostExt, InputExt, Listeners, NativesExt, Session, Streams},
+    session::{
+        ApuTap, AudioV25, HostExt, InputExt, Listeners, NativesExt, Session, Streams, WorldExt,
+    },
 };
 use std::{
     ffi::{CStr, CString, c_char},
@@ -43,6 +48,8 @@ pub struct Services {
     invoke: unsafe extern "C" fn(u64, *const u64, usize, *mut u64) -> bool,
     streams: Streams,
     audio: AudioV25,
+    world: WorldExt,
+    apu: ApuTap,
     data: CString,
 }
 static SERVICES: OnceLock<Services> = OnceLock::new();
@@ -56,10 +63,14 @@ struct Controller {
     stopped: bool,
     audio: Option<Box<audio::Audio>>,
     monitor: Option<Monitor>,
+    probe: apu_probe::Probe,
+    probe_log_ns: u64,
+    startup: native::Startup,
 }
 impl Controller {
-    fn idle(&self) {
-        metadata::set_on_foot(false);
+    fn idle(&self, s: &Services) {
+        native::route(s, &State::new());
+        metadata::set_receiver(false, false);
         metadata::publish(None, 0);
         wheel::publish(self.runtime as *mut _, None, 0);
         if self.runtime != 0 {
@@ -75,6 +86,7 @@ impl Controller {
     fn disable(&mut self, s: &Services, message: &str) {
         s.host.log(message);
         self.stopped = true;
+        native::stop();
         title::HOOK_GATE.store(0, Ordering::Release);
         self.monitor.take();
         if self.runtime != 0 {
@@ -137,7 +149,7 @@ impl Drop for Monitor {
     }
 }
 // Validate prefix sizes using raw pointers before forming references to extensions.
-const SESSION_NEEDED: usize = offset_of!(Session, audio_v25) + size_of::<AudioV25>();
+const SESSION_NEEDED: usize = offset_of!(Session, world_ext) + size_of::<WorldExt>();
 const LISTENERS_NEEDED: usize =
     offset_of!(Listeners, overlay) + size_of::<Option<extern "C" fn(&pengvin_mod::hud::Overlay)>>();
 unsafe fn tables(session: *const Session, listeners: *mut Listeners) -> bool {
@@ -184,9 +196,11 @@ unsafe fn initialize(
             },
             streams: ptr::addr_of!((*session).streams).read(),
             audio: ptr::addr_of!((*session).audio_v25).read(),
+            world: ptr::addr_of!((*session).world_ext).read(),
+            apu: ptr::addr_of!((*session).apu).read(),
         }
     };
-    let Some(title) = title::Title::validate(&s) else {
+    let Some(mut title) = title::Title::validate(&s) else {
         s.host.log(
             "Spotify Radio: unsupported title layout or missing native; initialization refused",
         );
@@ -200,12 +214,18 @@ unsafe fn initialize(
     if SERVICES.set(s).is_err() {
         return false;
     }
+    let services = SERVICES.get().unwrap();
+    let probe = apu_probe::Probe::start(services);
+    title.native_music = native::requested(services, probe.enabled());
     *CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Controller {
         title,
         runtime: 0,
         stopped: false,
         audio: None,
         monitor: None,
+        probe,
+        probe_log_ns: 0,
+        startup: native::Startup::default(),
     });
     *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(input::Input::default());
     unsafe {
@@ -282,12 +302,12 @@ fn run_tick(player: bool) {
         return;
     }
     if !player || s.natives.script_thread() == 0 {
-        c.idle();
+        c.idle(s);
         return;
     }
     match c.title.register(s) {
         Ok(false) => {
-            c.idle();
+            c.idle(s);
             return;
         }
         Err(error) => {
@@ -313,9 +333,12 @@ fn run_tick(player: bool) {
         .rev()
         .find(|v| **v == 6 || **v == 7)
         .map_or(0, |v| v - 5);
+    let maintenance_due =
+        c.probe.enabled() && backend::now().saturating_sub(c.probe_log_ns) >= 5_000_000_000;
+    let probe_due = maintenance_due && c.probe.diagnostics();
     let state = c
         .title
-        .sample(s, shortcut, power)
+        .sample(s, shortcut, power, probe_due)
         .unwrap_or_else(State::new);
     if c.runtime == 0 && state.flags & VALID != 0 {
         let Some(audio) = audio::Audio::open(s) else {
@@ -350,6 +373,7 @@ fn run_tick(player: bool) {
         return;
     }
     unsafe {
+        native::route(s, &state);
         spotify_radio_publish(c.runtime as *mut _, &state);
         if state.flags & (SELECTED | POWERED | FOCUSED | PAUSED) == SELECTED | POWERED | FOCUSED {
             for command in commands {
@@ -360,8 +384,242 @@ fn run_tick(player: bool) {
         }
         let mut info = Info::default();
         let info = (spotify_radio_info(c.runtime as *mut _, &mut info) == 0).then_some(info);
+        // PipeWire routing/render status for the diagnostic, captured before the
+        // Info is moved into the publishers below.
+        let render = info.as_ref().map(|i| {
+            (
+                i.routed,
+                i.playing,
+                i.captured,
+                i.rendered,
+                i.underruns,
+                i.overruns,
+            )
+        });
+        if c.probe.diagnostics() {
+            c.startup.sample(s, &state, info.as_ref());
+        }
         wheel::publish(c.runtime as *mut _, info.as_ref(), state.flags);
         metadata::publish(info, state.flags);
+        if maintenance_due {
+            c.probe_log_ns = backend::now();
+            native::save_if_live(s);
+        }
+        if probe_due {
+            native::report(s);
+            apu_probe_log(c, s, &state, render);
+        }
+    }
+}
+/// Emits a compact periodic diagnostic correlating the APU PCM tap activity with
+/// the native radio state (selected/custom station, powered, on-foot table radio
+/// via spatial `source`) and the PipeWire routing/render status. Throttled to one
+/// line every ~5 seconds; a no-op when the tap is unavailable.
+fn apu_probe_log(
+    c: &mut Controller,
+    s: &Services,
+    state: &State,
+    render: Option<(u32, u32, u64, u64, u64, u64)>,
+) {
+    let snap = c.probe.snapshot();
+    // Separate OUR custom-station identity from the native receiver state.
+    let selected = state.flags & SELECTED != 0;
+    let powered = state.flags & POWERED != 0;
+    let table = state.flags & TABLE_RADIO != 0;
+    let native = match c.title.last_table {
+        Some(obs) => {
+            let station = match obs.station_key {
+                Some(k) if obs.is_custom => format!("custom(key={k:#x})"),
+                Some(k) if k == title::STATION_KEY => format!("custom(key={k:#x})"),
+                Some(k) => format!("stock(key={k:#x})"),
+                None => "off/none".to_string(),
+            };
+            let power = match obs.power {
+                Some(1) => "on",
+                Some(0) => "off",
+                Some(_) => "other",
+                None => "unreadable",
+            };
+            // Report each decoded handle's status (pool/index/generation when
+            // decodable). A "valid" handle means the slot resolves with a
+            // matching generation; it is NOT asserted to be the music PCM voice.
+            let handle = |h: &title::HandleStatus| -> String {
+                use title::HandleStatus::*;
+                match h {
+                    Unreadable => "unreadable".into(),
+                    Empty => "empty".into(),
+                    Unverifiable {
+                        pool,
+                        index,
+                        generation,
+                    } => {
+                        format!("unverifiable(p={pool} i={index} g={generation:#x})")
+                    }
+                    Stale {
+                        pool,
+                        index,
+                        generation,
+                    } => {
+                        format!("stale(p={pool} i={index} g={generation:#x})")
+                    }
+                    Valid {
+                        pool,
+                        index,
+                        generation,
+                    } => {
+                        format!("valid(p={pool} i={index} g={generation:#x})")
+                    }
+                }
+            };
+            let level = |v: Option<f32>| v.map_or_else(|| "?".into(), |x| format!("{x:.4}"));
+            let vol = level(obs.volume_39c);
+            let outside = level(obs.exterior_input);
+            let inside = level(obs.interior_input);
+            let db = level(obs.exterior_db);
+            let [vt98, vt138, vta8, vtb0] = obs
+                .setup_rvas
+                .map(|r| r.map_or_else(|| "?".into(), |v| format!("{v:#x}")));
+            let profile = obs
+                .profile_1c8
+                .map(|p| format!("{p:#x}"))
+                .unwrap_or_else(|| "null".into());
+            let desc = format!(
+                "count={} first_ref={} first_flags={}",
+                obs.desc_count.map_or("?".into(), |c| c.to_string()),
+                obs.first_ref.map_or("none".into(), |r| format!("{r:#x}")),
+                obs.first_flags.map_or("none".into(), |f| format!("{f:#x}")),
+            );
+            let ptr = |p: Option<usize>| p.map_or_else(|| "null".into(), |v| format!("{v:#x}"));
+            // Raw fields 0x1834010 touches, reported without semantic labels.
+            // Readable null prints 0x0; unreadable prints "unreadable".
+            let raw = |v: Option<u64>| v.map_or_else(|| "unreadable".into(), |x| format!("{x:#x}"));
+            let fields = format!(
+                "f3e8={} f410={} f410_e0={} f410_100={}",
+                raw(obs.field_3e8),
+                raw(obs.field_410),
+                raw(obs.field_410_e0),
+                raw(obs.field_410_100),
+            );
+            // Live +0x338 sound object: its vtable RVA and method RVAs (+0x00,
+            // +0x10, +0x18). No method is ever called.
+            let sound_obj = match obs.sound_object {
+                title::SoundObject::NoHandle => "no-handle".to_string(),
+                title::SoundObject::Unreadable => "unreadable".to_string(),
+                title::SoundObject::Recycled => "recycled".to_string(),
+                title::SoundObject::Resolved {
+                    object,
+                    vtable_rva,
+                    vm0_rva,
+                    vm10_rva,
+                    vm18_rva,
+                    candidate: link,
+                } => format!(
+                    "obj={object:#x} vt={} vm0={} vm10={} vm18={} idx21c={} candidate={} ovt={} dvt={} lane={} channels={}",
+                    ptr(vtable_rva),
+                    ptr(vm0_rva),
+                    ptr(vm10_rva),
+                    ptr(vm18_rva),
+                    link.index.map_or_else(|| "?".into(), |v| v.to_string()),
+                    link.status,
+                    ptr(link.owner_vt),
+                    ptr(link.decoder_vt),
+                    link.lane.map_or_else(|| "?".into(), |v| v.to_string()),
+                    link.channels.map_or_else(|| "?".into(), |v| v.to_string()),
+                ),
+            };
+            format!(
+                "station={station} power={power} custom_ptr={} sound338={} sound340={} sound348={} vol39c={vol} profile1c8={profile} desc=[{desc}] fields=[{fields}] soundobj=[{sound_obj}] ext3cc={outside} int3d0={inside} ext_db={db} vt98={vt98} vt138={vt138} vta8={vta8} vtb0={vtb0} mod_gain={:.3} game_gain={:.3}",
+                obs.is_custom,
+                handle(&obs.sound_338),
+                handle(&obs.sound_340),
+                handle(&obs.sound_348),
+                state.receiver_volume,
+                state.radio_volume,
+            )
+        }
+        None => "no-nearby-receiver".to_string(),
+    };
+    let render = match render {
+        Some((routed, playing, captured, rendered, under, over)) => format!(
+            "routed={routed} playing={playing} captured={captured} rendered={rendered} under={under} over={over}"
+        ),
+        None => "unavailable".to_string(),
+    };
+    // Count how many active ids carried stereo, sustained mono, or a mixed
+    // mono+stereo window this interval, so a glance shows channel makeup.
+    let stereo_ids = snap.active.iter().filter(|s| s.has_stereo()).count();
+    let mono_ids = snap.active.iter().filter(|s| s.sustained_mono()).count();
+    let mixed_ids = snap.active.iter().filter(|s| s.mixed()).count();
+    // Header line: totals, true interval overflow, channel makeup, native and
+    // custom identity, PipeWire render. One line regardless of id count.
+    s.host.log(&format!(
+        "Spotify Radio: apu-probe/v2 total_calls={} total_frames={} overflow={} active_ids={} (stereo={stereo_ids} mono={mono_ids} mixed={mixed_ids}) | custom: selected={} powered={} table={} station_ptr={:#x} | native_table: {} | pipewire: {}",
+        snap.total_calls,
+        snap.total_frames,
+        snap.overflow_calls,
+        snap.active_ids,
+        selected,
+        powered,
+        table,
+        c.title.station,
+        native,
+        render,
+    ));
+    // Per-id rows, chunked so no single line is large. Covers EVERY active id so
+    // phases can be compared, capped at a generous bound to avoid runaway spam.
+    const PER_ROW: usize = 6;
+    const MAX_IDS: usize = 192;
+    let shown = snap.active.len().min(MAX_IDS);
+    for (chunk_no, chunk) in snap.active[..shown].chunks(PER_ROW).enumerate() {
+        let mut row = String::new();
+        for st in chunk {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            let kind = if st.mixed() {
+                "mix"
+            } else if st.has_stereo() {
+                "st"
+            } else {
+                "mo"
+            };
+            row.push_str(&format!(
+                "[id={} {kind} c={}/{} f={}/{} meanE={} peak={}]",
+                st.stream_id,
+                st.mono_calls,
+                st.stereo_calls,
+                st.mono_frames,
+                st.stereo_frames,
+                st.mean_energy_u,
+                st.peak_milli,
+            ));
+        }
+        s.host.log(&format!(
+            "Spotify Radio: apu-probe/v2 ids[{chunk_no}]: {row}"
+        ));
+    }
+    if snap.active.len() > MAX_IDS {
+        s.host.log(&format!(
+            "Spotify Radio: apu-probe/v2 ids truncated: {} more active",
+            snap.active.len() - MAX_IDS
+        ));
+    }
+    if c.title.last_table.is_some() {
+        let owners = s.stereo_owners().map_or_else(
+            || "unavailable".into(),
+            |pairs| {
+                let sample = pairs
+                    .iter()
+                    .take(32)
+                    .map(|(index, lane)| format!("{index}:{lane}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("count={} index:lane=[{sample}]", pairs.len())
+            },
+        );
+        s.host.log(&format!(
+            "Spotify Radio: apu-probe/v2 stereo-owners {owners}"
+        ));
     }
 }
 extern "C" fn shutdown() {
@@ -373,6 +631,7 @@ extern "C" fn shutdown() {
         // shutdown waited. With the controller removed no tick can re-enable it.
         title::HOOK_GATE.store(0, Ordering::Release);
         *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        native::stop();
         if let Some(mut c) = controller {
             c.monitor.take();
             if c.runtime != 0 {

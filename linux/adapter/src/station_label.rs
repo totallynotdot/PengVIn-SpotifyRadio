@@ -6,20 +6,64 @@ use crate::{
     title::{STATION_KEY, WKTT_KEY},
 };
 use pengvin_mod::{Install, hooks::RegsEx};
-use std::{cell::RefCell, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+};
 const LOOKUP: usize = 0x4ffe10;
 const SIGNATURE: &[u8] = &[
     0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xc8, 0xf7, 0xd0, 0xa9, 0xff, 0xff, 0x3f, 0,
 ];
-thread_local! { static REQUESTS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) }; }
+static TEMPLATE: AtomicU32 = AtomicU32::new(0);
+pub fn note_template(key: u32) {
+    TEMPLATE.store(key, Relaxed);
+}
+
+// Match the stock label only when the game requests the exact source key.
+// This observation never redirects a stock request or changes its result.
+fn worldwide(s: &Services, object: usize) -> bool {
+    let Some(p) = object.checked_add(8).and_then(|a| s.ptr(a)) else {
+        return false;
+    };
+    let mut narrow = [0; 13];
+    if s.bytes(p, &mut narrow).is_none() {
+        return false;
+    }
+    if narrow.eq_ignore_ascii_case(b"Worldwide FM\0") {
+        return true;
+    }
+    if narrow[1] != 0 {
+        return false;
+    }
+    let mut wide = [0; 26];
+    s.bytes(p, &mut wide).is_some()
+        && wide
+            .chunks_exact(2)
+            .zip(b"Worldwide FM\0")
+            .all(|(pair, ch)| pair[1] == 0 && pair[0].eq_ignore_ascii_case(ch))
+}
+
+thread_local! { static REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) }; }
 #[repr(C)]
 struct Text {
     vtable: usize,
     text: usize,
 }
 static LABEL: OnceLock<Text> = OnceLock::new();
-static UTF8: &[u8] = b"Spotify\0";
-static UTF16: [u16; 8] = [83, 112, 111, 116, 105, 102, 121, 0];
+// The carousel also consumes the display string after native case conversion.
+pub const DISPLAY_NAME: &[u8; 8] = b"SPOTIFY\0";
+static UTF16: [u16; DISPLAY_NAME.len()] = {
+    let mut wide = [0; DISPLAY_NAME.len()];
+    let mut i = 0;
+    while i < wide.len() {
+        wide[i] = DISPLAY_NAME[i] as u16;
+        i += 1;
+    }
+    wide
+};
 pub fn validate(s: &Services) -> bool {
     s.matches(LOOKUP, SIGNATURE)
 }
@@ -37,14 +81,23 @@ pub fn stage(s: &Services, install: &mut Install) -> bool {
 unsafe extern "win64" fn before(regs: *mut RegsEx) {
     let regs = unsafe { &mut *regs };
     let ours = regs.rdx as u32 == STATION_KEY;
-    REQUESTS.with(|requests| requests.borrow_mut().push(ours));
+    REQUESTS.with(|requests| requests.borrow_mut().push(regs.rdx as u32));
     if ours {
         regs.rdx = WKTT_KEY as u64;
     }
 }
 unsafe extern "win64" fn after(regs: *mut RegsEx) {
-    let ours = REQUESTS.with(|requests| requests.borrow_mut().pop().unwrap_or(false));
-    if !ours {
+    let key = REQUESTS.with(|requests| requests.borrow_mut().pop().unwrap_or(0));
+    if key != STATION_KEY {
+        if key != 0
+            && key == TEMPLATE.load(Relaxed)
+            && let Some(s) = SERVICES.get()
+            && worldwide(s, unsafe { (*regs).rax } as usize)
+            && TEMPLATE.compare_exchange(key, 0, Relaxed, Relaxed).is_ok()
+        {
+            s.host
+                .log("Spotify Radio: confirmed music template is Worldwide FM");
+        }
         return;
     }
     let Some(s) = SERVICES.get() else {
@@ -93,7 +146,7 @@ fn make_label(s: &Services, object: usize) -> Option<Text> {
         utf8.push(b);
     }
     let text = if NAMES.iter().any(|name| name.as_bytes() == utf8) {
-        UTF8.as_ptr() as usize
+        DISPLAY_NAME.as_ptr() as usize
     } else {
         let mut utf16 = Vec::new();
         for i in 0..128 {
@@ -118,6 +171,7 @@ mod tests {
     #[test]
     fn station_text_preserves_the_titles_utf8_or_utf16_object_contract() {
         let s = crate::tests::registry_services();
+        assert_eq!(String::from_utf16(&UTF16).unwrap().as_bytes(), DISPLAY_NAME);
         let object = s.host.base + 0x1000;
         let vtable = s.host.base + 0x2000;
         let source = s.host.base + 0x3000;
@@ -129,7 +183,7 @@ mod tests {
             crate::tests::put(source, &bytes);
             let label = make_label(&s, object).unwrap();
             assert_eq!(label.vtable, vtable);
-            assert_eq!(label.text, UTF8.as_ptr() as usize);
+            assert_eq!(label.text, DISPLAY_NAME.as_ptr() as usize);
             let bytes: Vec<u8> = name
                 .encode_utf16()
                 .chain([0])
@@ -141,6 +195,15 @@ mod tests {
                 UTF16.as_ptr() as usize
             );
         }
+        assert!(!worldwide(&s, object));
+        crate::tests::put(source, b"WORLDWIDE FM\0");
+        assert!(worldwide(&s, object));
+        let wide: Vec<_> = "Worldwide FM\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        crate::tests::put(source, &wide);
+        assert!(worldwide(&s, object));
         crate::tests::put(object, &0u64.to_le_bytes());
         assert!(make_label(&s, object).is_none());
     }
@@ -157,7 +220,7 @@ mod tests {
             before(&mut registers);
         }
         assert_eq!(registers.rdx, WKTT_KEY as u64);
-        REQUESTS.with(|requests| assert_eq!(*requests.borrow(), vec![false, true]));
+        REQUESTS.with(|requests| assert_eq!(*requests.borrow(), vec![WKTT_KEY, STATION_KEY]));
         REQUESTS.with(|requests| {
             requests.borrow_mut().pop();
         });

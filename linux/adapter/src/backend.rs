@@ -27,10 +27,14 @@ pub const SELECTED: u32 = 2;
 pub const POWERED: u32 = 4;
 pub const PAUSED: u32 = 8;
 pub const INTERIOR: u32 = 16;
+pub const HEADPHONES: u32 = 32;
+pub const PORTABLE: u32 = 64;
 pub const DIALOGUE: u32 = 128;
 pub const CINEMATIC: u32 = 256;
 pub const FOCUSED: u32 = 512;
 pub const WHEEL: u32 = 1024;
+pub const TABLE_RADIO: u32 = 2048;
+pub const NATIVE_TUNER: u32 = 4096;
 // UI power follows the selected game receiver, not Spotify's transport status.
 pub fn radio_on(flags: u32) -> bool {
     flags & (VALID | SELECTED | POWERED) == VALID | SELECTED | POWERED

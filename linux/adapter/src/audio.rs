@@ -53,6 +53,7 @@ unsafe extern "C" fn write(context: *mut c_void, data: *const f32, len: usize) -
     })
 }
 unsafe extern "C" fn flush(context: *mut c_void) {
+    crate::native::flush();
     if context.is_null() {
         return;
     }

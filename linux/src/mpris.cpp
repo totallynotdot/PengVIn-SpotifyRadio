@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mpris.h"
+#include <algorithm>
+#include <cctype>
 #include <dbus/dbus.h>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 namespace radio {
 namespace {
 using Message = std::unique_ptr<DBusMessage, decltype(&dbus_message_unref)>;
@@ -70,7 +73,16 @@ std::vector<std::string> Mpris::players() {
     dbus_message_iter_recurse(&i, &item);
     while (dbus_message_iter_get_arg_type(&item) == DBUS_TYPE_STRING) {
         auto name = string(item);
-        if (name == "org.mpris.MediaPlayer2.spotify" || name.starts_with("org.mpris.MediaPlayer2.spotify.")) names.push_back(name);
+        constexpr std::string_view prefix = "org.mpris.MediaPlayer2.";
+        if (name.starts_with(prefix)) {
+            std::string tail = name.substr(prefix.size());
+            std::transform(tail.begin(), tail.end(), tail.begin(),
+                           [](unsigned char c) { return char(std::tolower(c)); });
+            if (tail == "spotify" || tail.starts_with("spotify.")
+                || tail.starts_with("ytm") || tail.starts_with("youtube")) {
+                names.push_back(name);
+            }
+        }
         dbus_message_iter_next(&item);
     }
     return names;
@@ -105,6 +117,11 @@ Track Mpris::read(const std::string& player) {
     if (!dbus_message_iter_init(reply.get(), &i)) return track;
     dictionary(i, [&](const auto& key, auto value) {
         if (key == "PlaybackStatus") track.status = string(value);
+        else if (key == "Volume" && dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_DOUBLE) {
+            double volume{};
+            dbus_message_iter_get_basic(&value, &volume);
+            if (volume >= 0 && volume <= 16) track.volume = static_cast<float>(volume);
+        }
         else if (key == "CanControl") track.control = boolean(value);
         else if (key == "CanGoNext") track.next = boolean(value);
         else if (key == "CanGoPrevious") track.previous = boolean(value);

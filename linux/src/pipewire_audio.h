@@ -16,7 +16,7 @@ struct AudioConfig {
         spatial.interior=1.f; spatial.exterior=.55f/.65f;
         // Normalize the full-level capture to the native stations' measured
         // programme level before applying the game slider and spatial effects.
-        spatial.targetRms=.05f; spatial.minNormalizationGain=.1f;
+        spatial.targetRms=.015f; spatial.minNormalizationGain=.025f;
     }
 };
 struct AudioStats {

@@ -14,6 +14,10 @@
 #include <mutex>
 #include <thread>
 
+#ifdef SR_NATIVE_CAPTURE
+extern "C" void sr_native_volume(float) noexcept;
+#endif
+
 namespace {
 std::atomic<bool> claimed{};
 void text(char *out, size_t size, const std::string& source) {
@@ -43,12 +47,14 @@ struct sr_runtime {
         worker=std::thread([this] { run(); });
     }
     ~sr_runtime() { stop.store(true); wake.notify_all(); if (worker.joinable()) worker.join(); }
-    void publishInfo(const radio::Track& track, const radio::AudioStats& audio, const std::string& status) {
+    void publishInfo(const radio::Track& track, const radio::AudioStats& audio, const std::string& status, bool keepDisplay=false) {
         std::lock_guard lock(mutex);
-        text(info.title,sizeof info.title,track.title); text(info.artist,sizeof info.artist,track.artist);
+        if (!keepDisplay) {
+            text(info.title,sizeof info.title,track.title); text(info.artist,sizeof info.artist,track.artist);
+            artwork.request(track.id + "\n" + track.title + "\n" + track.artist,
+                track.title.empty() && track.artist.empty() ? "" : track.artwork);
+        }
         text(info.status,sizeof info.status,status);
-        artwork.request(track.id + "\n" + track.title + "\n" + track.artist,
-            track.title.empty() && track.artist.empty() ? "" : track.artwork);
         info.artwork_revision=artwork.revision();
         info.playing=track.status=="Playing"; info.routed_streams=audio.routed;
         info.captured_frames=audio.captured; info.rendered_frames=audio.rendered;
@@ -64,7 +70,9 @@ struct sr_runtime {
         PlaybackPolicy policy;
         std::string player, owner, status="Waiting for validated game state";
         uint32_t pid{};
-        uint64_t nextRead{}, retryAt{};
+        uint64_t nextRead{}, acquireUntil{};
+        ConnectionRetry retry;
+        bool tuning=false, powered=false;
         try {
             while (!stop.load()) {
                 sr_state next;
@@ -73,7 +81,14 @@ struct sr_runtime {
                 if (hostPaused.load()) effective.flags|=SR_PAUSED;
                 const auto now=monotonicNs();
                 try {
-                    if (now>=retryAt && fresh(state,now)) {
+                    if (retry.ready(now) && fresh(state,now)) {
+                        const bool selected=(effective.flags & (SR_SELECTED|SR_WHEEL))!=0;
+                        const bool active=(effective.flags & (SR_SELECTED|SR_POWERED|SR_PAUSED))==(SR_SELECTED|SR_POWERED);
+                        if ((selected && !tuning) || (active && !powered)) {
+                            nextRead=0;
+                            acquireUntil=now+1500000000ull;
+                        }
+                        tuning=selected; powered=active;
                         if (!media) media=std::make_unique<Mpris>();
                         if (media->changed() || now>=nextRead || policy.pending()) {
                             nextRead=now+1000000000ull;
@@ -92,7 +107,14 @@ struct sr_runtime {
                                 track=media->read(owner);
                             }
                         }
+                        if (selected && now<acquireUntil && track.title.empty())
+                            nextRead=std::min<uint64_t>(nextRead,now+100000000ull);
                         if (!owner.empty()) {
+#ifdef SR_NATIVE_CAPTURE
+                            sr_native_volume(track.volume);
+#endif
+                            // Make the first title available before PipeWire's initial round trips.
+                            if (!audio && !track.title.empty()) publishInfo(track,audioStats,"Connecting audio");
                             if (!audio) audio=std::make_unique<PipeWireAudio>(config,output,&emergencyMute,&hostPaused);
                             audio->update(mixState(effective,now));
                             audioStats=audio->service(pid);
@@ -114,6 +136,7 @@ struct sr_runtime {
                             }
                             policy.observe(track,now);
                             const auto method=policy.update(effective,now,owner,track,true);
+                            if (method=="Play") nextRead=0;
                             if (!method.empty() && media->command(owner,method)) {
                                 policy.sent(method,now,track);
                                 track=media->read(owner);
@@ -121,6 +144,7 @@ struct sr_runtime {
                                 nextRead=0;
                             }
                         } else commands.discard();
+                        retry.connected();
                     } else {
                         commands.discard();
                         if (audio) audio->update(mixState(effective,now));
@@ -130,14 +154,17 @@ struct sr_runtime {
                     // Destruction restores routes; retry without owning a previous
                     // session's pause or sending commands to a replacement player.
                     audio.reset(); media.reset(); audioStats={}; track={}; policy.reset(); owner.clear();
-                    status=error.what(); retryAt=now+2000000000ull; nextRead=0;
+                    status=std::string("Reconnect: ")+error.what(); retry.failed(monotonicNs()); nextRead=0;
                 }
-                publishInfo(track,audioStats,status);
+                publishInfo(track,audioStats,status,retry.keepDisplay(monotonicNs()));
                 std::unique_lock lock(waitMutex);
                 wake.wait_for(lock,std::chrono::milliseconds(20),[this]{return stop.load();});
             }
         } catch (...) {
             // Allocation failure must not escape a thread entry or a C ABI.
+        }
+        if (media && !owner.empty() && track.status == "Playing") {
+            try { media->command(owner, "Pause"); } catch (...) {}
         }
         audio.reset();
     }

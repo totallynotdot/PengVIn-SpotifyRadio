@@ -16,6 +16,7 @@ extern "C" void sr_personal_step(void* p, const sr_personal_input* in, sr_state*
     i.hints={static_cast<PortableStation>(in->station),static_cast<PowerPrompt>(in->prompt),in->volume,
         in->style_off!=0,in->label_at,in->prompt_at};
     if (self.radio.step(i)) { self.anchor=state->listener; self.radio.place({self.anchor.x,self.anchor.y,self.anchor.z}); }
+    if (i.selected || self.radio.automaticPortable()) state->flags |= SR_NATIVE_TUNER;
     if (self.radio.headgearMuted(i)) state->flags &= ~SR_SELECTED;
     else if (self.radio.current()!=FootMode::Off) {
         state->flags &= ~SR_INTERIOR;

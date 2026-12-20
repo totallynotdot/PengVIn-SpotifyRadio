@@ -12,3 +12,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pengvin-mod = { path = "../vendor/pengvin-mod", version = "=0.2.3" }
+
+[workspace]

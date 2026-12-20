@@ -200,6 +200,28 @@ int main(int argc,char** argv) {
         check(host.peak.load()>9900 && host.peak.load()<10050,
             "full radio volume preserves source level without a private attenuation");
         check(sound->peak.load()==0,"Spotify desktop output is silent during game playback");
+        // Transient unrelated streams disappearing must not trigger a fatal reconnect
+        // or interrupt Spotify capture routing.
+        for (int i=0; i<5; ++i) {
+            {
+                SoundFixture transient("radio-transient-out","radio-transient-in","Transient");
+                state.time=radio::monotonicNs(); audio.update(state);
+                audio.service(getpid());
+                std::this_thread::sleep_for(20ms);
+            }
+            state.time=radio::monotonicNs(); audio.update(state);
+            audio.service(getpid());
+        }
+        host.peak=0;
+        for (int n=0; n<20; ++n) {
+            state.time=radio::monotonicNs(); audio.update(state);
+            stats=audio.service(getpid());
+            std::this_thread::sleep_for(20ms);
+        }
+        check(stats.routed==1 && stats.status=="Spotify audio routed",
+            "transient stream churn preserves Spotify routing");
+        check(host.peak.load()>9900 && host.peak.load()<10050,
+            "transient stream churn preserves game audio level");
         for (float slider:{.2f,0.f,1.f,.2f}) {
             sound->volume(slider);
             for (int n=0;n<15;++n) { state.time=radio::monotonicNs(); audio.update(state); audio.service(getpid()); std::this_thread::sleep_for(20ms); }

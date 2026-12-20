@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pipewire_audio.h"
 #include "queue.h"
-#include "../../src/spatial-radio/SpatialProcessor.h"
+#include "SpatialProcessor.h"
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -24,6 +25,10 @@
 #include <sstream>
 #include <vector>
 #include <utility>
+
+#ifdef SR_NATIVE_CAPTURE
+extern "C" bool sr_native_capture(const float*, uint32_t) noexcept;
+#endif
 
 namespace radio {
 namespace {
@@ -122,7 +127,8 @@ struct PipeWireAudio::Impl {
     Queue<MixState,128> states;
     MixState current;
     spotify_radio::SpatialProcessor dsp;
-    std::array<short,8192*2> input{}, processed{};
+    std::array<float,8192*2> captureInput{};
+    std::array<short,8192*2> input{};
     std::array<float,8192*2> samples{};
     std::atomic<uint64_t> captured{}, rendered{}, underruns{}, overruns{};
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -170,9 +176,32 @@ struct PipeWireAudio::Impl {
         auto& self = *static_cast<Impl*>(data);
         if (id == PW_ID_CORE && seq == self.syncSequence) { self.synchronized = true; pw_thread_loop_signal(self.loop, false); }
     }
-    static void coreError(void *data, uint32_t, int, int, const char *) {
+    static void coreError(void *data, uint32_t id, int seq, int res, const char *message) {
+        (void)seq;
         auto& self = *static_cast<Impl*>(data);
-        self.failed = true; self.failure = "PipeWire connection or graph operation failed";
+        // Async -ENOENT for a vanished node/client proxy (including "unknown resource <id>"
+        // reported on PW_ID_CORE when the server already dropped that proxy id) is a
+        // normal race during stream churn, not a core disconnect.
+        const uint32_t metadataProxy = self.metadata
+            ? pw_proxy_get_id(reinterpret_cast<pw_proxy*>(self.metadata)) : PW_ID_ANY;
+        bool transientMissing = false;
+        if (res == -ENOENT && id != metadataProxy) {
+            if (id != PW_ID_CORE) {
+                transientMissing = true;
+            } else if (message) {
+                if (const char *at = std::strstr(message, "unknown resource ")) {
+                    uint32_t target{};
+                    const char *start = at + 17;
+                    const auto parsed = std::from_chars(start, start + std::strlen(start), target);
+                    transientMissing = parsed.ec == std::errc{} &&
+                        target != PW_ID_CORE && target != metadataProxy;
+                }
+            }
+        }
+        if (transientMissing) return;
+        self.failed = true;
+        self.failure = "PipeWire error id=" + std::to_string(id) + " res=" + std::to_string(res) +
+            (message && *message ? std::string(": ") + message : "");
         self.routeReady.store(false); pw_thread_loop_signal(self.loop, false);
     }
     static void nodeInfo(void *data, const pw_node_info *info) {
@@ -189,8 +218,13 @@ struct PipeWireAudio::Impl {
         const auto *params=spa_pod_find_prop(param,nullptr,SPA_PROP_params);
         if (!params || !spa_pod_is_struct(&params->value)) return;
         VolumeLimits limits; bool haveMin=false,haveMax=false;
-        const spa_pod *item; const char *key=nullptr; bool value=false;
-        SPA_POD_STRUCT_FOREACH(&params->value,item) {
+        const char *key=nullptr; bool value=false;
+        // SPA_POD_STRUCT_FOREACH, spelled out: in PipeWire 1.0's headers (Ubuntu 24.04) the macro
+        // assigns a void* to the iterator, which C++ refuses.
+        const void *body=SPA_POD_BODY_CONST(&params->value);
+        const uint32_t size=SPA_POD_BODY_SIZE(&params->value);
+        for (auto *item=static_cast<const spa_pod*>(body); spa_pod_is_inside(body,size,item);
+             item=static_cast<const spa_pod*>(spa_pod_next(item))) {
             if (!value) { key=nullptr; spa_pod_get_string(item,&key); }
             else if (key && !std::strcmp(key,"channelmix.min-volume")) haveMin=spa_pod_get_float(item,&limits.min)==0;
             else if (key && !std::strcmp(key,"channelmix.max-volume")) haveMax=spa_pod_get_float(item,&limits.max)==0;
@@ -231,13 +265,17 @@ struct PipeWireAudio::Impl {
                 auto node = std::make_unique<Node>();
                 node->loop=self.loop; node->owner=&self;
                 if (props) { const spa_dict_item *item; spa_dict_for_each(item, props) node->props[item->key] = item->value; }
-                node->proxy = static_cast<pw_node*>(pw_registry_bind(self.registry,id,type,std::min(version,uint32_t(PW_VERSION_NODE)),0));
-                if (!node->proxy) return;
-                static const auto events = [] { pw_node_events e{}; e.version=PW_VERSION_NODE_EVENTS; e.info=nodeInfo; e.param=nodeParam; return e; }();
-                pw_node_add_listener(node->proxy, &node->listener, &events, node.get());
-                if (node->props[PW_KEY_MEDIA_CLASS]=="Stream/Output/Audio") {
-                    uint32_t param=SPA_PARAM_Props;
-                    pw_node_subscribe_params(node->proxy,&param,1);
+                const auto cls = node->props[PW_KEY_MEDIA_CLASS];
+                if (cls.empty() || cls == "Stream/Output/Audio" || cls == "Stream/Input/Audio" ||
+                    node->props[PW_KEY_NODE_NAME] == self.sinkName) {
+                    node->proxy = static_cast<pw_node*>(pw_registry_bind(self.registry,id,type,std::min(version,uint32_t(PW_VERSION_NODE)),0));
+                    if (!node->proxy) return;
+                    static const auto events = [] { pw_node_events e{}; e.version=PW_VERSION_NODE_EVENTS; e.info=nodeInfo; e.param=nodeParam; return e; }();
+                    pw_node_add_listener(node->proxy, &node->listener, &events, node.get());
+                    if (cls == "Stream/Output/Audio") {
+                        uint32_t param=SPA_PARAM_Props;
+                        pw_node_subscribe_params(node->proxy,&param,1);
+                    }
                 }
                 self.nodes.emplace(id, std::move(node));
             } else if (!std::strcmp(type, PW_TYPE_INTERFACE_Client)) {
@@ -322,10 +360,10 @@ struct PipeWireAudio::Impl {
             auto& d=b->datas[0];
             const auto offset=std::min(d.chunk->offset,d.maxsize);
             const auto bytes=std::min(d.chunk->size,d.maxsize-offset);
-            if (d.chunk->stride == 4 || d.chunk->stride == 0) {
+            if (d.chunk->stride == 8 || d.chunk->stride == 0) {
                 const auto *samples=static_cast<const char*>(d.data)+offset;
-                self.render(samples,bytes/4);
-                self.captured.fetch_add(bytes/4,std::memory_order_relaxed);
+                self.render(samples,bytes/8);
+                self.captured.fetch_add(bytes/8,std::memory_order_relaxed);
             }
         }
         pw_stream_queue_buffer(self.capture,buffer);
@@ -347,11 +385,22 @@ struct PipeWireAudio::Impl {
         // conversion; no second desktop playback stream or clock is needed.
         for (uint32_t offset=0; offset<frames;) {
             const auto count=std::min<uint32_t>(8192,frames-offset);
-            std::memcpy(input.data(),source+offset*4,count*4);
+            std::memcpy(captureInput.data(),source+offset*8,count*8);
+#ifdef SR_NATIVE_CAPTURE
+            // Feed full-precision float stereo; native normalizer scales before S16 ring.
+            if (sr_native_capture(captureInput.data(),count)) {
+                rendered.fetch_add(count,std::memory_order_relaxed);
+                offset+=count;
+                continue;
+            }
+#endif
+            for (uint32_t i=0; i<count*2; ++i) {
+                const float s=std::isfinite(captureInput[i]) ? std::clamp(captureInput[i],-1.f,1.f) : 0.f;
+                input[i]=static_cast<short>(s*32767.f);
+            }
             dsp.setRadioVolume(current.volume);
-            if (!dsp.render(input.data(),processed.data(),count,current.gain,current.mode))
-                std::fill_n(processed.data(),count*2,short{});
-            for (uint32_t i=0;i<count*2;++i) samples[i]=processed[i]/32768.f;
+            if (!dsp.render(input.data(),samples.data(),count,current.gain,current.mode,current.tableDistance))
+                std::fill_n(samples.data(),count*2,0.f);
             const auto written=std::min<size_t>(count*2,output.write(output.context,samples.data(),count*2));
             rendered.fetch_add(written/2,std::memory_order_relaxed);
             overruns.fetch_add(count-written/2,std::memory_order_relaxed);
@@ -371,7 +420,7 @@ struct PipeWireAudio::Impl {
         static const auto events=[] { pw_stream_events e{}; e.version=PW_VERSION_STREAM_EVENTS; e.state_changed=streamState; e.process=captureProcess; return e; }();
         pw_stream_add_listener(capture,&captureListener,&events,this);
         uint8_t storage[1024]; spa_pod_builder builder=SPA_POD_BUILDER_INIT(storage,sizeof storage);
-        spa_audio_info_raw format{}; format.format=SPA_AUDIO_FORMAT_S16; format.rate=rate; format.channels=2;
+        spa_audio_info_raw format{}; format.format=SPA_AUDIO_FORMAT_F32; format.rate=rate; format.channels=2;
         format.position[0]=SPA_AUDIO_CHANNEL_FL; format.position[1]=SPA_AUDIO_CHANNEL_FR;
         const spa_pod *params[]={spa_format_audio_raw_build(&builder,SPA_PARAM_EnumFormat,&format)};
         // The host's PCM writer may take its queue lock: run on the PipeWire
@@ -632,6 +681,7 @@ struct PipeWireAudio::Impl {
             {
                 std::string name=p[PW_KEY_APP_NAME], binary=p[PW_KEY_APP_PROCESS_BINARY];
                 std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return char(std::tolower(c));});
+                std::transform(binary.begin(),binary.end(),binary.begin(),[](unsigned char c){return char(std::tolower(c));});
                 uint32_t process{};
                 if (const auto at=p.find(PW_KEY_APP_PROCESS_ID); at!=p.end()) {
                     // Keep per-stream identity for bridges such as PulseAudio.
@@ -639,7 +689,9 @@ struct PipeWireAudio::Impl {
                 } else if (const auto at=clients.find(integer(p[PW_KEY_CLIENT_ID])); at!=clients.end()) {
                     process=at->second->pid;
                 }
-                selected=(name=="spotify" || binary=="spotify") && descendant(process,pid);
+                selected=(name=="spotify" || binary=="spotify"
+                          || name.find("ytm")!=std::string::npos || name.find("youtube")!=std::string::npos
+                          || binary=="ytm-rs" || binary=="ytm_rs") && descendant(process,pid);
             }
             if (!selected) continue;
             auto it=routes.find(id);

@@ -188,6 +188,7 @@ struct PersonalRadioInput {
 class PersonalRadio {
 public:
     FootMode current() const { return portable.active() ? FootMode::Portable : foot.current(); }
+    bool automaticPortable() const { return portable.active(); }
     bool poweredOff() const { return confirmedOff; }
     bool headgearMuted(const PersonalRadioInput& in) const {
         return current() != FootMode::Portable && foot.headgearMuted(in.selected, in.otherStation);

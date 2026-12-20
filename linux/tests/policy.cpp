@@ -21,6 +21,20 @@ int main(int argc,char **argv) {
     state.radio_volume=.25f;
     check(mixState(state,state.timestamp_ns).volume==.25f,"native radio gain reaches the mixer without a private multiplier");
     state.radio_volume=1;
+    ConnectionRetry retry;
+    uint64_t t=1000000000ull;
+    const auto first=t;
+    for (uint64_t ms : {50,150,450,1000,2000,2000}) {
+        retry.failed(t);
+        const auto due=t+ms*1000000ull;
+        check(!retry.ready(due-1) && retry.ready(due),"reconnect deadline");
+        check(retry.keepDisplay(t)==(t-first<750000000ull),"metadata grace never extends");
+        t=due;
+    }
+    retry.connected();
+    check(retry.ready(t) && !retry.keepDisplay(t),"successful connection clears retry");
+    retry.failed(t);
+    check(retry.ready(t+50000000ull),"first retry restored");
     PlaybackPolicy policy; Track track; track.id="one"; track.status="Playing";
     check(policy.update(state,state.timestamp_ns,":1.1",track,false).empty(),"no autoplay by default");
     state.flags |= SR_PAUSED;
@@ -93,6 +107,85 @@ int main(int argc,char **argv) {
     check(policy.update(state,state.timestamp_ns,":1.4",track,true).empty(),"detuning a paused track sends no redundant pause");
     state.flags |= SR_SELECTED;
     check(policy.update(state,state.timestamp_ns,":1.4",track,true)=="Play","new tuning activation permits autoplay again");
+    // A vehicle can retain the private station while its radio is switched off.
+    policy.reset();
+    track.status="Playing";
+    state.flags=SR_VALID|SR_SELECTED|SR_INTERIOR|SR_POWERED;
+    const auto at=state.timestamp_ns;
+    policy.update(state,at,":1.4",track,true);
+    state.flags &= ~(SR_INTERIOR|SR_POWERED);
+    check(policy.update(state,at,":1.4",track,true)=="Pause","exit pauses YTM");
+    policy.sent("Pause",at,track);
+    state.flags |= SR_INTERIOR;
+    track.status="Paused";
+    policy.observe(track,at+1);
+    check(policy.update(state,at+1,":1.4",track,true).empty(),"new vehicle stays silent until powered");
+    state.flags |= SR_POWERED;
+    check(policy.update(state,at+2,":1.4",track,true)=="Play","new receiver starts the track");
+    policy.sent("Play",at+2,track);
+    track.status="Playing";
+    policy.observe(track,at+3);
+    policy.update(state,at+3,":1.4",track,true);
+    state.flags &= ~SR_POWERED;
+    track.status="Paused";
+    policy.update(state,at+4,":1.4",track,true);
+    state.flags |= SR_POWERED;
+    check(policy.update(state,at+5,":1.4",track,true)=="Play","power cycle re-arms selected vehicle");
+    // A refused D-Bus Play does not consume activation or flood the player.
+    check(policy.update(state,at+6,":1.4",track,true).empty(),"throttle failed Play");
+    check(policy.update(state,at+300000000,":1.4",track,true)=="Play","retry a refused Play");
+    policy.sent("Play",at+300000000,track);
+    track.status="Playing"; policy.observe(track,at+300000001);
+    track.status="Paused";
+    check(policy.update(state,at+300000002,":1.4",track,true).empty(),"respect manual pause after retry");
+    // Out-of-range table radio drops and returns while still on in game.
+    policy.reset();
+    track.status="Playing";
+    state.flags=SR_VALID|SR_SELECTED|SR_POWERED|SR_TABLE_RADIO;
+    state.timestamp_ns=at;
+    check(policy.update(state,at,":1.6",track,true).empty(),"playing table radio needs no command");
+    state.flags=SR_VALID;
+    check(policy.update(state,at+1,":1.6",track,true)=="Pause","leaving table radio range pauses player");
+    policy.sent("Pause",at+1,track);
+    track.status="Paused";
+    policy.observe(track,at+2);
+    check(policy.ownsPause(),"table out-of-range pause is owned");
+    state.flags=SR_VALID|SR_SELECTED|SR_POWERED|SR_TABLE_RADIO;
+    check(policy.update(state,at+3,":1.6",track,true)=="Play","returning to table radio range resumes player");
+    // Stopped status starts on activation and respects manual userAction().
+    policy.reset();
+    track.status="Stopped";
+    state.flags=SR_VALID|SR_SELECTED|SR_POWERED|SR_INTERIOR;
+    state.timestamp_ns=at;
+    check(policy.update(state,at,":1.7",track,true)=="Play","stopped track starts on activation");
+    policy.userAction();
+    check(policy.update(state,at+1,":1.7",track,true).empty(),"manual userAction prevents restarting stopped track");
+    // Retry bound: 4 refused Play attempts stop at 4; power cycle re-arms.
+    policy.reset();
+    track.status="Paused";
+    t=at;
+    state.flags=SR_VALID|SR_SELECTED|SR_POWERED|SR_INTERIOR;
+    state.timestamp_ns=t;
+    check(policy.update(state,t,":1.8",track,true)=="Play","retry attempt 1");
+    t+=200000000ull; state.timestamp_ns=t-1;
+    check(policy.update(state,t-1,":1.8",track,true).empty(),"attempt 2 waits for backoff");
+    state.timestamp_ns=t;
+    check(policy.update(state,t,":1.8",track,true)=="Play","retry attempt 2");
+    t+=500000000ull; state.timestamp_ns=t-1;
+    check(policy.update(state,t-1,":1.8",track,true).empty(),"attempt 3 waits for backoff");
+    state.timestamp_ns=t;
+    check(policy.update(state,t,":1.8",track,true)=="Play","retry attempt 3");
+    t+=1000000000ull; state.timestamp_ns=t-1;
+    check(policy.update(state,t-1,":1.8",track,true).empty(),"attempt 4 waits for backoff");
+    state.timestamp_ns=t;
+    check(policy.update(state,t,":1.8",track,true)=="Play","retry attempt 4");
+    t+=2000000000ull; state.timestamp_ns=t;
+    check(policy.update(state,t,":1.8",track,true).empty(),"retry bound stops after 4 attempts");
+    state.flags &= ~SR_POWERED;
+    policy.update(state,t+1,":1.8",track,true);
+    state.flags |= SR_POWERED;
+    state.timestamp_ns=t+2;
+    check(policy.update(state,t+2,":1.8",track,true)=="Play","power cycle re-arms after retry bound");
     Queue<uint32_t,64> queue;
     std::thread producer([&]{for(uint32_t i=0;i<100000;++i) while(!queue.push(i)) std::this_thread::yield();});
     for(uint32_t i=0;i<100000;++i) { uint32_t value; while(!queue.pop(value)) std::this_thread::yield(); check(value==i,"SPSC ordering"); }
